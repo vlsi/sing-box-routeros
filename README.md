@@ -1,32 +1,33 @@
 # sing-box for MikroTik RouterOS
 
-This Linux ARM64 image runs sing-box on routers such as the RB5009. The entrypoint redirects forwarded IPv4 TCP to port 12345 with iptables-legacy. UDP uses the TUN routes in your sing-box configuration.
+Use an ARM64 MikroTik router such as the RB5009 as a sing-box gateway for selected LAN traffic. RouterOS sends that traffic to the container. Inside the container, iptables-legacy redirects forwarded IPv4 TCP to port `12345`, and sing-box handles UDP through the TUN interface. You supply the proxy configuration and credentials.
 
 ## Install on RouterOS
 
-Download the ARM64 Docker archive and its SHA-256 file from [GitHub Releases](https://github.com/vlsi/sing-box-routeros/releases). Verify the archive with `sha256sum -c <archive>.sha256`, upload the TAR to the router, and import it through the RouterOS Container menu. Each release also lists its versioned GHCR image.
+The router needs the `container` package, container support enabled in device mode, and a VETH that gives the container an IPv4 default route. For first-time setup, follow the [MikroTik container guide](https://manual.mikrotik.com/docs/containers/).
 
-Use a VETH with an IPv4 default route and mount the following directories:
-
-| Container path | Contents |
-| --- | --- |
-| `/etc/sing-box` | Your `config.json` and any local rule sets it references |
-| `/var/lib/sing-box` | Writable persistent state, including `cache.db` when file caching is enabled |
-
-Configure an IPv4 `redirect` inbound listening on `0.0.0.0:12345`. For a TUN gateway, enable `auto_route`, leave `auto_redirect` off, and route the intended client traffic to the container in RouterOS. Keep VPN credentials in the mounted configuration.
+1. Download the ARM64 TAR and its `.sha256` file from the [latest release](https://github.com/vlsi/sing-box-routeros/releases/latest) into the same directory. Run `sha256sum -c` with the checksum filename and confirm the TAR reports `OK`.
+2. Prepare your `config.json` with an IPv4 [redirect inbound](https://sing-box.sagernet.org/configuration/inbound/redirect/) listening on `0.0.0.0:12345`. On the [TUN inbound](https://sing-box.sagernet.org/configuration/inbound/tun/), set `auto_route` to `true` and `auto_redirect` to `false`.
+3. Upload the TAR to the router and import it in **Container**. Select the VETH and mount the directory containing `config.json`, credentials, and referenced rule sets at `/etc/sing-box`. Mount a writable, persistent directory at `/var/lib/sing-box` to retain state such as `cache.db` across image upgrades.
+4. Start the container. Route the intended client traffic to its VETH IP address in RouterOS. From a selected client, check both a TCP connection and UDP traffic that your configuration sends through the gateway.
 
 ## Update sing-box
 
-Give the [Renovate GitHub App](https://github.com/apps/renovate) access to this repository. It proposes the latest stable upstream release and the SHA-256 of its Linux ARM64 musl archive together in one PR. Renovate enables GitHub auto-merge for stable patch and minor updates. Major updates require a manual merge. Publishing a release is a separate manual step.
-
-The required ARM64 gateway check starts the image, queries DNS for a FakeIP address, and checks the TUN interface and TCP redirect rule.
+With the [Renovate GitHub App](https://github.com/apps/renovate) enabled for the repository, Renovate opens a PR for the latest stable sing-box release with a Linux ARM64 musl archive. It updates the version and the archive’s SHA-256 together. Patch and minor updates merge automatically after the required `ARM64 gateway` check passes. Major updates require a manual merge. For any merged update, [publish a release](#publish-a-release) when you are ready to distribute the image.
 
 ## Publish a release
 
-From **Actions → Release RouterOS image → Run workflow**, choose `main`. Revision `1` publishes `v<sing-box-version>`. To publish a packaging change for the same upstream version, use revision `2` or higher, which adds `-r2`, `-r3`, and so on.
+Run [Release RouterOS image](https://github.com/vlsi/sing-box-routeros/actions/workflows/release.yml) from `main`. Choose revision `1` for the first image of a sing-box version (`v1.14.7`, for example). To publish packaging changes for that same version, choose the next revision (`v1.14.7-r2`).
 
-The workflow pushes the versioned image to GHCR and publishes a GitHub Release with the Docker TAR and its SHA-256 file. A failed publication can be retried from the same commit while its release is a draft.
+The workflow publishes the versioned image to GHCR and attaches the Docker TAR and checksum to the [GitHub release](https://github.com/vlsi/sing-box-routeros/releases). If publication fails while the release is a draft, retry from the same commit with the same revision.
 
 ## Build locally
 
-Run `./build-image.sh` on an ARM64 Docker host or a host with ARM64 emulation. The script builds `sing-box-routeros:build` and checks the packaged binary version and iptables extension.
+From the repository root, build and test with Docker on ARM64 or with ARM64 emulation:
+
+```sh
+./build-image.sh
+./tests/gateway.sh sing-box-routeros:build
+```
+
+The build checks the sing-box version and iptables extension. The gateway test needs `/dev/net/tun` and `NET_ADMIN` in the container. It checks that sing-box returns a FakeIP address and that the TUN interface and TCP redirect rule are present.
