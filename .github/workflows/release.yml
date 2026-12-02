@@ -1,0 +1,66 @@
+name: Release RouterOS image
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Image revision for this sing-box version (1 for the first build)
+        required: true
+        default: '1'
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency: release-routeros-image
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Choose release tag
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]]
+          version=$(sed -n 's/^ARG SING_BOX_VERSION=//p' Dockerfile)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if [[ "$REVISION" != 1 ]]; then tag="$tag-r$REVISION"; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$tag" >> "$GITHUB_ENV"
+      - name: Build and verify image
+        run: ./build-image.sh "$IMAGE"
+      - run: ./tests/gateway.sh "$IMAGE"
+      - name: Prepare release archive
+        run: |
+          archive="sing-box-routeros-${TAG}-arm64.tar"
+          docker save -o "$archive" "$IMAGE"
+          sha256sum "$archive" > "$archive.sha256"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Publish image and release archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code origin "refs/tags/$TAG"; then
+            echo "Tag $TAG already exists. Choose another image revision." >&2
+            exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
+          fi
+          draft=$(gh release list --json tagName,isDraft --limit 100 | jq -r --arg tag "$TAG" '.[] | select(.tagName == $tag) | .isDraft')
+          if [[ -z "$draft" ]]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "ARM64 image for MikroTik RouterOS: \`$IMAGE\`."
+          else
+            [[ "$draft" == true ]]
+            target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
+            [[ "$target" == "$GITHUB_SHA" ]]
+          fi
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          gh release edit "$TAG" --draft=false
