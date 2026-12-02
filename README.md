@@ -17,7 +17,9 @@ Configure an IPv4 `redirect` inbound listening on `0.0.0.0:12345`. For a TUN gat
 
 ## Update sing-box
 
-Give the [Renovate GitHub App](https://github.com/apps/renovate) access to this repository. It proposes the latest stable upstream release and the SHA-256 of its Linux ARM64 musl archive together in one PR. The ARM64 gateway check starts the image, queries DNS for a FakeIP address, and checks the TUN interface and TCP redirect rule.
+Give the [Renovate GitHub App](https://github.com/apps/renovate) access to this repository. It proposes the latest stable upstream release and the SHA-256 of its Linux ARM64 musl archive together in one PR. Renovate enables GitHub auto-merge for stable patch and minor updates. Major updates require a manual merge. Publishing a release is a separate manual step.
+
+The required ARM64 gateway check starts the image, queries DNS for a FakeIP address, and checks the TUN interface and TCP redirect rule.
 
 ## Publish a release
 
