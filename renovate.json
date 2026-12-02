@@ -1,11 +1,17 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "enabledManagers": ["custom.regex"],
+  "enabledManagers": [
+    "custom.regex"
+  ],
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^Dockerfile$/"],
-      "matchStrings": ["ARG SING_BOX_VERSION=(?<currentValue>[^\\s]+)\\s+ARG SING_BOX_DIGEST=(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG SING_BOX_VERSION=(?<currentValue>[^\\s]+)\\s+ARG SING_BOX_DIGEST=(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
       "depNameTemplate": "SagerNet/sing-box",
       "datasourceTemplate": "custom.singBoxArm64",
       "versioningTemplate": "semver"
@@ -15,14 +21,26 @@
     "singBoxArm64": {
       "defaultRegistryUrlTemplate": "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
       "transformTemplates": [
-        "($v := $substringAfter(tag_name, 'v'); $asset := assets[name = ('sing-box-' & $v & '-linux-arm64-musl.tar.gz')]; {'sourceUrl': 'https://github.com/SagerNet/sing-box', 'releases': [draft = false and prerelease = false and $exists($asset.digest) ? {'version': $v, 'digest': $asset.digest, 'releaseTimestamp': published_at, 'changelogUrl': html_url}]})"
+        "($v := $substringAfter(tag_name, 'v'); $asset := assets[name = ('sing-box-' & $v & '-linux-arm64-musl.tar.gz')]; {'sourceUrl': 'https://github.com/SagerNet/sing-box', 'releases': [draft = false and prerelease = false and $contains(tag_name, /^v[0-9]+\\.[0-9]+\\.[0-9]+$/) and $exists($asset.digest) ? {'version': $v, 'digest': $asset.digest, 'releaseTimestamp': published_at, 'changelogUrl': html_url}]})"
       ]
     }
   },
   "packageRules": [
     {
-      "matchPackageNames": ["SagerNet/sing-box"],
+      "matchPackageNames": [
+        "SagerNet/sing-box"
+      ],
       "allowedVersions": "/^[0-9]+\\.[0-9]+\\.[0-9]+$/"
+    },
+    {
+      "matchPackageNames": [
+        "SagerNet/sing-box"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "automerge": true
     }
   ]
 }
