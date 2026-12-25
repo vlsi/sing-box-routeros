@@ -31,3 +31,7 @@ From the repository root, build and test with Docker on ARM64 or with ARM64 emul
 ```
 
 The build checks the sing-box version and iptables extension. The gateway test needs `/dev/net/tun` and `NET_ADMIN` in the container. It checks that sing-box returns a FakeIP address and that the TUN interface and TCP redirect rule are present.
+
+## BGP rule-set announcer variant
+
+An optional build variant adds an announce-only `bgp` service (`-tags with_bgp`) to `sing-box` 1.14.11 so `sing-box` can advertise IP prefixes from loaded rule-sets directly to BGP peers while keeping the standard `Dockerfile` and `./build-image.sh` build unchanged. See [docs/bgp.md](docs/bgp.md) for the configuration format, reproducible build and test scripts, limitations, and measured memory overhead.

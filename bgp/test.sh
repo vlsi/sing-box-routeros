@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+"$script_dir/prepare-source.sh" "$work_dir/sing-box"
+
+(
+    cd "$work_dir/sing-box"
+
+    echo "=== Verify stub build (without with_bgp) ==="
+    go build ./include ./option
+
+    echo "=== Verify Linux ARM64 cross-compile (with_bgp) ==="
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags with_bgp ./service/bgp ./include ./option
+
+    echo "=== Run patched corebgp tests with race detector ==="
+    go test -race -v -shuffle=on -count=1 github.com/jwhited/corebgp
+
+    echo "=== Run full BGP unit and local-peer integration tests with race detector ==="
+    go test -race -v -shuffle=on -count=1 -tags with_bgp ./service/bgp/...
+)

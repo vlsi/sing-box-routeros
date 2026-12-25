@@ -1,0 +1,843 @@
+//go:build with_bgp
+
+package bgp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	boxService "github.com/sagernet/sing-box/adapter/service"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption"
+	"github.com/sagernet/sing/service"
+
+	"github.com/jwhited/corebgp"
+	"go4.org/netipx"
+)
+
+const (
+	defaultBGPPort      uint16 = 179
+	minHoldTimeSeconds  uint16 = 3
+	maxHoldTimeSeconds  uint16 = 65535
+	defaultHoldTime            = 90 * time.Second
+	defaultConnectRetry        = 5 * time.Second
+	defaultIdleHoldTime        = 5 * time.Second
+)
+
+// RegisterService registers the "bgp" service constructor with registry.
+func RegisterService(registry *boxService.Registry) {
+	boxService.Register[option.BGPServiceOptions](registry, C.TypeBGP, NewService)
+}
+
+type announcementGroup struct {
+	includeTags     []string
+	excludeTags     []string
+	includeStatic   []netip.Prefix
+	excludeStatic   []netip.Prefix
+	policy          prefixPolicy
+	includeRuleSets []adapter.RuleSet
+	excludeRuleSets []adapter.RuleSet
+	peers           []*peerController
+
+	mu      sync.Mutex
+	current *prefixSnapshot
+}
+
+type Service struct {
+	boxService.Adapter
+	ctx           context.Context
+	logger        log.ContextLogger
+	router        adapter.Router
+	network       adapter.NetworkManager
+	routerID      netip.Addr
+	listenAddr    string
+	bindInterface string
+	routingMark   uint32
+	peers         []*peerController
+	groups        []*announcementGroup
+	ruleSetTags   []string
+	ruleSets      map[string]adapter.RuleSet
+}
+
+var _ adapter.Service = (*Service)(nil)
+
+// NewService validates BGP service options and builds peer controllers without
+// opening sockets or resolving rule-sets yet.
+func NewService(ctx context.Context, logger log.ContextLogger, tag string, options option.BGPServiceOptions) (adapter.Service, error) {
+	if options.RouterID == nil {
+		return nil, E.New("missing router_id")
+	}
+	routerID := netip.Addr(*options.RouterID).Unmap()
+	if !routerID.Is4() || routerID.IsUnspecified() || routerID.IsMulticast() {
+		return nil, E.New("router_id must be a valid non-zero unicast IPv4 address")
+	}
+	if len(options.Peers) == 0 {
+		return nil, E.New("missing peers")
+	}
+	if options.BindInterface != "" && !(C.IsLinux || C.IsDarwin || C.IsWindows) {
+		return nil, E.New("`bind_interface` is only supported on Linux, macOS and Windows")
+	}
+	if options.RoutingMark > 0 && !C.IsLinux {
+		return nil, E.New("`routing_mark` is only supported on Linux")
+	}
+
+	var listenAddr string
+	if options.Listen != nil || options.ListenPort > 0 {
+		addr := netip.IPv4Unspecified()
+		if options.Listen != nil {
+			addr = netip.Addr(*options.Listen).Unmap()
+			if !addr.IsValid() {
+				return nil, E.New("invalid listen address")
+			}
+		}
+		port := options.ListenPort
+		if port == 0 {
+			port = defaultBGPPort
+		}
+		listenAddr = net.JoinHostPort(addr.String(), strconv.Itoa(int(port)))
+	}
+
+	s := &Service{
+		Adapter:       boxService.NewAdapter(C.TypeBGP, tag),
+		ctx:           ctx,
+		logger:        logger,
+		router:        service.FromContext[adapter.Router](ctx),
+		network:       service.FromContext[adapter.NetworkManager](ctx),
+		routerID:      routerID,
+		listenAddr:    listenAddr,
+		bindInterface: options.BindInterface,
+		routingMark:   uint32(options.RoutingMark),
+		ruleSets:      make(map[string]adapter.RuleSet),
+	}
+
+	seenPeers := make(map[netip.Addr]struct{}, len(options.Peers))
+	groupByKey := make(map[string]*announcementGroup)
+	tagSet := make(map[string]struct{})
+
+	for i, peerOpt := range options.Peers {
+		resolved, groupSpec, err := resolvePeerOptions(routerID, options, peerOpt)
+		if err != nil {
+			return nil, E.Cause(err, "peer[", i, "]")
+		}
+		if resolved.passive && listenAddr == "" {
+			return nil, E.New("peer[", i, "]: passive peer requires `listen` or `listen_port`")
+		}
+		if _, dup := seenPeers[resolved.remoteAddr]; dup {
+			return nil, E.New("peer[", i, "]: duplicate remote_address ", resolved.remoteAddr)
+		}
+		seenPeers[resolved.remoteAddr] = struct{}{}
+
+		ctrl := newPeerController(logger, resolved)
+		s.peers = append(s.peers, ctrl)
+
+		key := groupSpec.cacheKey()
+		group, exists := groupByKey[key]
+		if !exists {
+			group = &announcementGroup{
+				includeTags:   groupSpec.includeTags,
+				excludeTags:   groupSpec.excludeTags,
+				includeStatic: groupSpec.includeStatic,
+				excludeStatic: groupSpec.excludeStatic,
+				policy:        groupSpec.policy,
+			}
+			groupByKey[key] = group
+			s.groups = append(s.groups, group)
+			for _, rsTag := range group.includeTags {
+				tagSet[rsTag] = struct{}{}
+			}
+			for _, rsTag := range group.excludeTags {
+				tagSet[rsTag] = struct{}{}
+			}
+		}
+		group.peers = append(group.peers, ctrl)
+	}
+
+	s.ruleSetTags = make([]string, 0, len(tagSet))
+	for rsTag := range tagSet {
+		s.ruleSetTags = append(s.ruleSetTags, rsTag)
+	}
+	slices.Sort(s.ruleSetTags)
+
+	return s, nil
+}
+
+// Start implements [adapter.Lifecycle]. Rule-sets are resolved and referenced
+// during StartStateInitialize so file watchers and cleanup honor them, and the
+// BGP speaker starts during StartStateStart after remote rule-sets load.
+func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateInitialize:
+		if s.router == nil {
+			if len(s.ruleSetTags) > 0 {
+				return E.New("missing router in context")
+			}
+			return nil
+		}
+		for _, rsTag := range s.ruleSetTags {
+			ruleSet, loaded := s.router.RuleSet(rsTag)
+			if !loaded {
+				return E.New("rule-set not found: ", rsTag)
+			}
+			ruleSet.IncRef()
+			s.ruleSets[rsTag] = ruleSet
+			rs := ruleSet
+			scope.Add(func() error {
+				rs.DecRef()
+				return nil
+			})
+		}
+		for _, group := range s.groups {
+			group.includeRuleSets = make([]adapter.RuleSet, len(group.includeTags))
+			for i, rsTag := range group.includeTags {
+				group.includeRuleSets[i] = s.ruleSets[rsTag]
+			}
+			group.excludeRuleSets = make([]adapter.RuleSet, len(group.excludeTags))
+			for i, rsTag := range group.excludeTags {
+				group.excludeRuleSets[i] = s.ruleSets[rsTag]
+			}
+		}
+	case adapter.StartStateStart:
+		for _, rsTag := range s.ruleSetTags {
+			ruleSet := s.ruleSets[rsTag]
+			meta := ruleSet.Metadata()
+			if !meta.ContainsIPCIDRRule {
+				s.logger.Warn("rule-set ", rsTag, " contains no destination ip_cidr rules")
+			} else if meta.ContainsNonIPCIDRRule {
+				s.logger.Warn("rule-set ", rsTag, " contains non-IP rules; only destination ip_cidr entries are announced")
+			}
+		}
+
+		for i, group := range s.groups {
+			snapshot, err := group.rebuild()
+			if err != nil {
+				return E.Cause(err, "build initial prefixes for announcement group[", i, "]")
+			}
+			group.mu.Lock()
+			group.current = snapshot
+			group.mu.Unlock()
+			for _, peer := range group.peers {
+				peer.setSnapshot(snapshot)
+			}
+		}
+
+		for _, rsTag := range s.ruleSetTags {
+			ruleSet := s.ruleSets[rsTag]
+			tag := rsTag
+			element := ruleSet.RegisterCallback(func(_ adapter.RuleSet) {
+				s.onRuleSetUpdated(tag)
+			})
+			rs := ruleSet
+			scope.Add(func() error {
+				rs.UnregisterCallback(element)
+				return nil
+			})
+		}
+
+		if err := s.startServer(scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) startServer(scope *adapter.Scope) error {
+	server, err := corebgp.NewServer(s.routerID)
+	if err != nil {
+		return E.Cause(err, "create BGP server")
+	}
+
+	var interfaceFinder control.InterfaceFinder
+	if s.network != nil {
+		interfaceFinder = s.network.InterfaceFinder()
+	} else {
+		interfaceFinder = control.NewDefaultInterfaceFinder()
+	}
+
+	for _, ctrl := range s.peers {
+		peerOpts := []corebgp.PeerOption{
+			corebgp.WithPort(int(ctrl.cfg.remotePort)),
+			corebgp.WithHoldTime(ctrl.cfg.holdTimeSeconds),
+			corebgp.WithConnectRetryTime(time.Duration(ctrl.cfg.connectRetryTime)),
+			corebgp.WithIdleHoldTime(time.Duration(ctrl.cfg.idleHoldTime)),
+		}
+		if ctrl.cfg.passive {
+			peerOpts = append(peerOpts, corebgp.WithPassive())
+		}
+		if ctrl.cfg.localAddr.IsValid() {
+			peerOpts = append(peerOpts, corebgp.WithLocalAddress(ctrl.cfg.localAddr))
+		}
+		if dialControl := buildDialerControl(ctrl.cfg, interfaceFinder); dialControl != nil {
+			peerOpts = append(peerOpts, corebgp.WithDialerControl(dialControl))
+		}
+		err = server.AddPeer(corebgp.PeerConfig{
+			RemoteAddress: ctrl.cfg.remoteAddr,
+			LocalAS:       ctrl.cfg.localAS,
+			RemoteAS:      ctrl.cfg.remoteAS,
+		}, ctrl, peerOpts...)
+		if err != nil {
+			return E.Cause(err, "add BGP peer ", ctrl.cfg.remoteAddr)
+		}
+	}
+
+	var listeners []net.Listener
+	if s.listenAddr != "" {
+		lc := net.ListenConfig{
+			Control: buildListenerControl(s.bindInterface, s.routingMark, s.peers, interfaceFinder),
+		}
+		lis, err := lc.Listen(s.ctx, "tcp", s.listenAddr)
+		if err != nil {
+			return E.Cause(err, "listen BGP on ", s.listenAddr)
+		}
+		listeners = append(listeners, lis)
+		s.logger.Info("BGP listening on ", lis.Addr())
+	}
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		serveErr := server.Serve(listeners)
+		if serveErr != nil && !errors.Is(serveErr, corebgp.ErrServerClosed) {
+			s.logger.Error("BGP server stopped with error: ", serveErr)
+		}
+	}()
+
+	scope.Add(func() error {
+		server.Close()
+		<-serveDone
+		return nil
+	})
+	return nil
+}
+
+func (s *Service) onRuleSetUpdated(tag string) {
+	for _, group := range s.groups {
+		if !slices.Contains(group.includeTags, tag) && !slices.Contains(group.excludeTags, tag) {
+			continue
+		}
+		group.mu.Lock()
+		snapshot, err := group.rebuild()
+		if err != nil {
+			group.mu.Unlock()
+			s.logger.Error("rejecting BGP update after rule-set ", tag, " reload (keeping previous routes): ", err)
+			continue
+		}
+		group.current = snapshot
+		for _, peer := range group.peers {
+			peer.setSnapshot(snapshot)
+		}
+		group.mu.Unlock()
+	}
+}
+
+func (g *announcementGroup) rebuild() (*prefixSnapshot, error) {
+	var includeSets []*netipx.IPSet
+	for _, rs := range g.includeRuleSets {
+		includeSets = append(includeSets, rs.ExtractIPSet()...)
+	}
+	var excludeSets []*netipx.IPSet
+	for _, rs := range g.excludeRuleSets {
+		excludeSets = append(excludeSets, rs.ExtractIPSet()...)
+	}
+	return buildPrefixSnapshot(includeSets, g.includeStatic, excludeSets, g.excludeStatic, g.policy)
+}
+
+type announcementGroupSpec struct {
+	includeTags   []string
+	excludeTags   []string
+	includeStatic []netip.Prefix
+	excludeStatic []netip.Prefix
+	policy        prefixPolicy
+}
+
+func (g announcementGroupSpec) cacheKey() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "v4=%t;v6=%t;def=%t;max=%d;r4=%d-%d;r6=%d-%d;",
+		g.policy.ipv4Enabled, g.policy.ipv6Enabled, g.policy.allowDefaultRoute,
+		g.policy.maxPrefixes, g.policy.minIPv4Bits, g.policy.maxIPv4Bits,
+		g.policy.minIPv6Bits, g.policy.maxIPv6Bits)
+	b.WriteString("inc=")
+	b.WriteString(strings.Join(g.includeTags, ","))
+	b.WriteString(";exc=")
+	b.WriteString(strings.Join(g.excludeTags, ","))
+	b.WriteString(";pinc=")
+	for i, p := range g.includeStatic {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p.String())
+	}
+	b.WriteString(";pexc=")
+	for i, p := range g.excludeStatic {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p.String())
+	}
+	return b.String()
+}
+
+func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer option.BGPPeerOptions) (resolvedPeerConfig, announcementGroupSpec, error) {
+	if peer.RemoteAddress == nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("missing remote_address")
+	}
+	remoteAddr := netip.Addr(*peer.RemoteAddress).Unmap()
+	if !remoteAddr.IsValid() || remoteAddr.IsUnspecified() || remoteAddr.IsMulticast() {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("invalid remote_address: ", remoteAddr)
+	}
+
+	localAS := peer.LocalAS
+	if localAS == 0 {
+		localAS = svc.LocalAS
+	}
+	if localAS == 0 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("missing local_as")
+	}
+	if peer.RemoteAS == 0 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("missing remote_as")
+	}
+
+	var localAddr netip.Addr
+	if peer.LocalAddress != nil {
+		localAddr = netip.Addr(*peer.LocalAddress).Unmap()
+		if !localAddr.IsValid() || localAddr.IsUnspecified() || localAddr.IsMulticast() {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("invalid local_address: ", localAddr)
+		}
+		if localAddr.Is4() != remoteAddr.Is4() {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("local_address and remote_address must use the same IP family")
+		}
+	}
+
+	remotePort := peer.RemotePort
+	if remotePort == 0 {
+		remotePort = defaultBGPPort
+	}
+
+	bindInterface := peer.BindInterface
+	if bindInterface == "" {
+		bindInterface = svc.BindInterface
+	}
+	if bindInterface != "" && !(C.IsLinux || C.IsDarwin || C.IsWindows) {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`bind_interface` is only supported on Linux, macOS and Windows")
+	}
+	routingMark := uint32(peer.RoutingMark)
+	if routingMark == 0 {
+		routingMark = uint32(svc.RoutingMark)
+	}
+	if routingMark > 0 && !C.IsLinux {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`routing_mark` is only supported on Linux")
+	}
+	if peer.MD5Password != "" && !platformSupportsMD5 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`md5_password` is only supported on Linux")
+	}
+	if peer.TTL > 0 && !platformSupportsTTL {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`ttl` is not supported on this platform")
+	}
+
+	ann := mergeAnnouncementOptions(svc.BGPAnnouncementOptions, peer.BGPAnnouncementOptions)
+	if len(ann.RuleSet) == 0 && len(ann.Prefixes) == 0 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("at least one `rule_set` or `prefixes` entry is required")
+	}
+
+	ipv4NextHop, ipv6NextHop, err := parseNextHops(ann.NextHop)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+
+	ipv4Enabled, ipv6Enabled, err := resolveFamilies(ann.Families, remoteAddr, ipv4NextHop, ipv6NextHop)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+
+	if ipv4Enabled && !ipv4NextHop.IsValid() {
+		if localAddr.Is4() {
+			ipv4NextHop = localAddr
+		} else {
+			ipv4NextHop = routerID
+		}
+	}
+	if ipv6Enabled && !ipv6NextHop.IsValid() {
+		if localAddr.Is6() {
+			ipv6NextHop = localAddr
+		} else {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("IPv6 family requires an IPv6 `next_hop` or IPv6 `local_address`")
+		}
+	}
+
+	origin, err := parseOrigin(ann.Origin)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+
+	isIBGP := localAS == peer.RemoteAS
+	if !isIBGP && ann.LocalPref != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`local_pref` is only valid for iBGP peers (local_as == remote_as)")
+	}
+
+	communities := make([]uint32, 0, len(ann.Communities))
+	for _, raw := range ann.Communities {
+		c, parseErr := parseCommunity(raw)
+		if parseErr != nil {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, parseErr
+		}
+		communities = append(communities, c)
+	}
+
+	largeCommunities := make([]largeCommunity, 0, len(ann.LargeCommunities))
+	for _, raw := range ann.LargeCommunities {
+		lc, parseErr := parseLargeCommunity(raw)
+		if parseErr != nil {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, parseErr
+		}
+		largeCommunities = append(largeCommunities, lc)
+	}
+
+	encodedAttrs, err := encodeRouteAttributes(routeAttributes{
+		origin:           origin,
+		localAS:          localAS,
+		isIBGP:           isIBGP,
+		ipv4NextHop:      ipv4NextHop,
+		ipv6NextHop:      ipv6NextHop,
+		med:              ann.MED,
+		localPref:        ann.LocalPref,
+		communities:      communities,
+		largeCommunities: largeCommunities,
+	})
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+
+	holdTimeSec, err := parseHoldTimeSeconds(ann.HoldTime)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+	connectRetry := time.Duration(ann.ConnectRetryTime)
+	if connectRetry == 0 {
+		connectRetry = defaultConnectRetry
+	} else if connectRetry < 0 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("connect_retry_time must be positive")
+	}
+	idleHold := time.Duration(ann.IdleHoldTime)
+	if idleHold == 0 {
+		idleHold = defaultIdleHoldTime
+	} else if idleHold < 0 {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("idle_hold_time must be positive")
+	}
+
+	policy, err := buildPrefixPolicy(ann, ipv4Enabled, ipv6Enabled)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
+	}
+
+	includeStatic, err := normalizePrefixList(ann.Prefixes)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.Cause(err, "prefixes")
+	}
+	excludeStatic, err := normalizePrefixList(ann.ExcludePrefixes)
+	if err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.Cause(err, "exclude_prefixes")
+	}
+
+	includeTags := dedupSortedStrings(ann.RuleSet)
+	excludeTags := dedupSortedStrings(ann.ExcludeRuleSet)
+
+	cfg := resolvedPeerConfig{
+		remoteAddr:       remoteAddr,
+		remotePort:       remotePort,
+		remoteAS:         peer.RemoteAS,
+		localAS:          localAS,
+		localAddr:        localAddr,
+		passive:          peer.Passive,
+		md5Password:      peer.MD5Password,
+		ttl:              peer.TTL,
+		bindInterface:    bindInterface,
+		routingMark:      routingMark,
+		holdTimeSeconds:  holdTimeSec,
+		connectRetryTime: int64(connectRetry),
+		idleHoldTime:     int64(idleHold),
+		ipv4:             ipv4Enabled,
+		ipv6:             ipv6Enabled,
+		encodedAttrs:     encodedAttrs,
+	}
+	groupSpec := announcementGroupSpec{
+		includeTags:   includeTags,
+		excludeTags:   excludeTags,
+		includeStatic: includeStatic,
+		excludeStatic: excludeStatic,
+		policy:        policy,
+	}
+	return cfg, groupSpec, nil
+}
+
+func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions) option.BGPAnnouncementOptions {
+	merged := base
+	if len(override.RuleSet) > 0 || len(override.Prefixes) > 0 {
+		merged.RuleSet = override.RuleSet
+		merged.Prefixes = override.Prefixes
+	}
+	if len(override.ExcludeRuleSet) > 0 {
+		merged.ExcludeRuleSet = override.ExcludeRuleSet
+	}
+	if len(override.ExcludePrefixes) > 0 {
+		merged.ExcludePrefixes = override.ExcludePrefixes
+	}
+	if len(override.NextHop) > 0 {
+		merged.NextHop = override.NextHop
+	}
+	if len(override.Families) > 0 {
+		merged.Families = override.Families
+	}
+	if override.Origin != "" {
+		merged.Origin = override.Origin
+	}
+	if override.MED != nil {
+		merged.MED = override.MED
+	}
+	if override.LocalPref != nil {
+		merged.LocalPref = override.LocalPref
+	}
+	if len(override.Communities) > 0 {
+		merged.Communities = override.Communities
+	}
+	if len(override.LargeCommunities) > 0 {
+		merged.LargeCommunities = override.LargeCommunities
+	}
+	if override.AllowDefaultRoute != nil {
+		merged.AllowDefaultRoute = override.AllowDefaultRoute
+	}
+	if override.MaxPrefixes != nil {
+		merged.MaxPrefixes = override.MaxPrefixes
+	}
+	if override.MinIPv4PrefixLength > 0 {
+		merged.MinIPv4PrefixLength = override.MinIPv4PrefixLength
+	}
+	if override.MaxIPv4PrefixLength > 0 {
+		merged.MaxIPv4PrefixLength = override.MaxIPv4PrefixLength
+	}
+	if override.MinIPv6PrefixLength > 0 {
+		merged.MinIPv6PrefixLength = override.MinIPv6PrefixLength
+	}
+	if override.MaxIPv6PrefixLength > 0 {
+		merged.MaxIPv6PrefixLength = override.MaxIPv6PrefixLength
+	}
+	if override.HoldTime != nil {
+		merged.HoldTime = override.HoldTime
+	}
+	if override.ConnectRetryTime != 0 {
+		merged.ConnectRetryTime = override.ConnectRetryTime
+	}
+	if override.IdleHoldTime != 0 {
+		merged.IdleHoldTime = override.IdleHoldTime
+	}
+	return merged
+}
+
+func parseNextHops(addrs []netip.Addr) (ipv4, ipv6 netip.Addr, err error) {
+	for _, raw := range addrs {
+		addr := raw.Unmap()
+		if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
+			return netip.Addr{}, netip.Addr{}, E.New("invalid next_hop address: ", raw)
+		}
+		if addr.Is4() {
+			if ipv4.IsValid() {
+				return netip.Addr{}, netip.Addr{}, E.New("at most one IPv4 next_hop is allowed")
+			}
+			ipv4 = addr
+		} else {
+			if ipv6.IsValid() {
+				return netip.Addr{}, netip.Addr{}, E.New("at most one IPv6 next_hop is allowed")
+			}
+			ipv6 = addr
+		}
+	}
+	return ipv4, ipv6, nil
+}
+
+func resolveFamilies(raw []string, remoteAddr, ipv4NH, ipv6NH netip.Addr) (ipv4, ipv6 bool, err error) {
+	if len(raw) == 0 {
+		ipv4 = remoteAddr.Is4() || ipv4NH.IsValid()
+		ipv6 = remoteAddr.Is6() || ipv6NH.IsValid()
+		return ipv4, ipv6, nil
+	}
+	for _, family := range raw {
+		switch strings.ToLower(family) {
+		case "ipv4":
+			ipv4 = true
+		case "ipv6":
+			ipv6 = true
+		default:
+			return false, false, E.New("unknown address family: ", family)
+		}
+	}
+	return ipv4, ipv6, nil
+}
+
+func parseHoldTimeSeconds(raw *badoption.Duration) (uint16, error) {
+	if raw == nil {
+		return uint16(defaultHoldTime / time.Second), nil
+	}
+	d := time.Duration(*raw)
+	if d == 0 {
+		return 0, nil
+	}
+	if d < 0 || d%time.Second != 0 {
+		return 0, E.New("hold_time must be a whole number of seconds")
+	}
+	sec := d / time.Second
+	if sec < time.Duration(minHoldTimeSeconds) || sec > time.Duration(maxHoldTimeSeconds) {
+		return 0, E.New("hold_time must be 0s or between 3s and 65535s")
+	}
+	return uint16(sec), nil
+}
+
+func buildPrefixPolicy(ann option.BGPAnnouncementOptions, ipv4Enabled, ipv6Enabled bool) (prefixPolicy, error) {
+	maxPrefixes := DefaultMaxPrefixes
+	if ann.MaxPrefixes != nil {
+		if *ann.MaxPrefixes == 0 {
+			return prefixPolicy{}, E.New("max_prefixes must be greater than 0")
+		}
+		maxPrefixes = *ann.MaxPrefixes
+	}
+
+	min4 := ann.MinIPv4PrefixLength
+	max4 := ann.MaxIPv4PrefixLength
+	if max4 == 0 {
+		max4 = 32
+	}
+	if min4 > 32 || max4 > 32 || min4 > max4 {
+		return prefixPolicy{}, E.New("invalid IPv4 prefix length range: ", min4, "..", max4)
+	}
+
+	min6 := ann.MinIPv6PrefixLength
+	max6 := ann.MaxIPv6PrefixLength
+	if max6 == 0 {
+		max6 = 128
+	}
+	if min6 > 128 || max6 > 128 || min6 > max6 {
+		return prefixPolicy{}, E.New("invalid IPv6 prefix length range: ", min6, "..", max6)
+	}
+
+	return prefixPolicy{
+		ipv4Enabled:       ipv4Enabled,
+		ipv6Enabled:       ipv6Enabled,
+		allowDefaultRoute: common.PtrValueOrDefault(ann.AllowDefaultRoute),
+		maxPrefixes:       maxPrefixes,
+		minIPv4Bits:       min4,
+		maxIPv4Bits:       max4,
+		minIPv6Bits:       min6,
+		maxIPv6Bits:       max6,
+	}, nil
+}
+
+func normalizePrefixList(raw []netip.Prefix) ([]netip.Prefix, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for i, p := range raw {
+		if !p.IsValid() {
+			return nil, E.New("[", i, "]: invalid prefix")
+		}
+		out = append(out, normalizePrefix(p))
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	return slices.Compact(out), nil
+}
+
+func dedupSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
+	var fn control.Func
+	if cfg.bindInterface != "" {
+		fn = control.Append(fn, control.BindToInterface(interfaceFinder, cfg.bindInterface, -1))
+	}
+	if cfg.routingMark > 0 {
+		fn = control.Append(fn, control.RoutingMark(cfg.routingMark))
+	}
+	if cfg.ttl > 0 {
+		isV4 := cfg.remoteAddr.Is4()
+		ttl := cfg.ttl
+		fn = control.Append(fn, func(_, _ string, rawConn syscall.RawConn) error {
+			var setErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				setErr = setSocketTTL(int(fd), isV4, ttl)
+			}); err != nil {
+				return err
+			}
+			return setErr
+		})
+	}
+	if cfg.md5Password != "" {
+		remoteAddr := cfg.remoteAddr
+		password := cfg.md5Password
+		fn = control.Append(fn, func(_, _ string, rawConn syscall.RawConn) error {
+			var setErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				setErr = setSocketMD5(int(fd), remoteAddr, password)
+			}); err != nil {
+				return err
+			}
+			return setErr
+		})
+	}
+	return fn
+}
+
+func buildListenerControl(bindInterface string, routingMark uint32, peers []*peerController, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
+	var fn control.Func
+	if bindInterface != "" {
+		fn = control.Append(fn, control.BindToInterface(interfaceFinder, bindInterface, -1))
+	}
+	if routingMark > 0 {
+		fn = control.Append(fn, control.RoutingMark(routingMark))
+	}
+	var md5Peers []resolvedPeerConfig
+	for _, p := range peers {
+		if p.cfg.md5Password != "" {
+			md5Peers = append(md5Peers, p.cfg)
+		}
+	}
+	if len(md5Peers) > 0 {
+		fn = control.Append(fn, func(_, _ string, rawConn syscall.RawConn) error {
+			var setErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				for _, p := range md5Peers {
+					if err := setSocketMD5(int(fd), p.remoteAddr, p.md5Password); err != nil {
+						setErr = err
+						return
+					}
+				}
+			}); err != nil {
+				return err
+			}
+			return setErr
+		})
+	}
+	return fn
+}

@@ -1,0 +1,41 @@
+--- a/constant/proxy.go
++++ b/constant/proxy.go
+@@ -35,6 +35,7 @@
+ 	TypeResolved           = "resolved"
+ 	TypeSSMAPI             = "ssm-api"
+ 	TypeAPI                = "api"
++	TypeBGP                = "bgp"
+ 	TypeCCM                = "ccm"
+ 	TypeOCM                = "ocm"
+ 	TypeOOMKiller          = "oom-killer"
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -151,6 +151,7 @@
+ 	registerDERPService(registry)
+ 	registerOOMKillerService(registry)
+ 	registerUSBIPServices(registry)
++	registerBGPService(registry)
+ 	registerStubForRemovedServices(registry)
+ 
+ 	return registry
+--- a/go.mod
++++ b/go.mod
+@@ -18,6 +18,7 @@
+ 	github.com/gofrs/uuid/v5 v5.5.1
+ 	github.com/insomniacslk/dhcp v0.0.0-20260220084031-5adc3eb26f91
+ 	github.com/jsimonetti/rtnetlink v1.4.1
++	github.com/jwhited/corebgp v0.8.5
+ 	github.com/libdns/acmedns v0.5.0
+ 	github.com/libdns/alidns v1.0.6
+ 	github.com/libdns/cloudflare v0.2.2
+--- a/go.sum
++++ b/go.sum
+@@ -161,6 +161,8 @@
+ github.com/jsimonetti/rtnetlink v1.4.1/go.mod h1:xJjT7t59UIZ62GLZbv6PLLo8VFrostJMPBAheR6OM8w=
+ github.com/jsimonetti/rtnetlink/v2 v2.2.0 h1:/KfZ310gOAFrXXol5VwnFEt+ucldD/0dsSRZwpHCP9w=
+ github.com/jsimonetti/rtnetlink/v2 v2.2.0/go.mod h1:lbjDHxC+5RJ08lzPeA90Ls2pEoId3F08MoEMlhfHxeI=
++github.com/jwhited/corebgp v0.8.5 h1:9/+Hzm89jxydgpApeEd7WBGhy+tDpEpEnP/SfHTqY9I=
++github.com/jwhited/corebgp v0.8.5/go.mod h1:8/RyTZZCCc1tEe1JMcUAb05XMwFBYBK9ryXVxAoU53g=
+ github.com/klauspost/compress v1.19.1 h1:VsB4HPswih7mmZ8WleSFQ75c/Ui1M4trX5oAsJnhSlk=
+ github.com/klauspost/compress v1.19.1/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
+ github.com/klauspost/cpuid/v2 v2.3.0 h1:S4CRMLnYUhGeDFDqkGriYKdfoFlDnMtqTiI/sFzhA9Y=

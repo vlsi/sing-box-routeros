@@ -1,0 +1,27 @@
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=arm64
+RUN apk add --no-cache git patch
+WORKDIR /src
+COPY bgp /src/bgp
+RUN /src/bgp/prepare-source.sh /src/sing-box
+WORKDIR /src/sing-box
+RUN . /src/bgp/sing-box.env && \
+    DEFAULT_TAGS=$(cat release/DEFAULT_BUILD_TAGS_OTHERS) && \
+    LDFLAGS_SHARED=$(cat release/LDFLAGS) && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath \
+        -tags "${DEFAULT_TAGS},with_bgp" \
+        -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION}' ${LDFLAGS_SHARED} -s -w -buildid=" \
+        -o /out/sing-box \
+        ./cmd/sing-box && \
+    cp LICENSE /out/LICENSE
+
+FROM alpine:3.23
+LABEL org.opencontainers.image.source="https://github.com/vlsi/sing-box-routeros"
+RUN apk add --no-cache ca-certificates iproute2 iptables iptables-legacy tzdata
+COPY --from=builder /out/sing-box /usr/local/bin/sing-box
+COPY --from=builder /out/LICENSE /usr/share/licenses/sing-box/LICENSE
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["run", "-D", "/var/lib/sing-box", "-c", "/etc/sing-box/config.json"]
