@@ -33,14 +33,14 @@
  	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
  )
 +
-+replace github.com/jwhited/corebgp => github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac
++replace github.com/jwhited/corebgp => github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970
 --- a/go.sum
 +++ b/go.sum
 @@ -378,5 +378,7 @@
  github.com/vishvananda/netns v0.0.0-20200728191858-db3c7e526aae/go.mod h1:DD4vA1DwXk04H54A1oHXtwZmA0grkVMdPxx/VGLCah0=
  github.com/vishvananda/netns v0.0.5 h1:DfiHV+j8bA32MFM7bfEunvT8IAqQ/NzSJHtcmW5zdEY=
  github.com/vishvananda/netns v0.0.5/go.mod h1:SpkAiCQRtJ6TvvxPnOSyH3BMl6unz3xZlaprSwhNNJM=
-+github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac h1:8O6eeA+M5SM/8atVZHz1nn/Ye7KUdK7FDeZASs757+M=
-+github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac/go.mod h1:8/RyTZZCCc1tEe1JMcUAb05XMwFBYBK9ryXVxAoU53g=
++github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970 h1:pctDSyy/NbaxzGo/PxGiMX5aF9a/dIz1+gSFkbaEw4A=
++github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970/go.mod h1:8/RyTZZCCc1tEe1JMcUAb05XMwFBYBK9ryXVxAoU53g=
  github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=

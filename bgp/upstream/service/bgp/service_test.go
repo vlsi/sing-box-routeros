@@ -1445,3 +1445,249 @@ func TestBGPService_ConfigValidationRejectsInvalidOptions(t *testing.T) {
 		})
 	}
 }
+
+func makeBulkTestPrefixes(count int) badoption.Listable[netip.Prefix] {
+	prefixes := make(badoption.Listable[netip.Prefix], 0, count)
+	for i := 0; i < count; i++ {
+		n := i * 2
+		b1 := byte(10 + (n>>16)&0x3F)
+		b2 := byte((n >> 8) & 0xFF)
+		b3 := byte(n & 0xFF)
+		prefixes = append(prefixes, netip.PrefixFrom(netip.AddrFrom4([4]byte{b1, b2, b3, 0}), 24))
+	}
+	return prefixes
+}
+
+func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.Box, net.Conn) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+	peerPort := uint16(lis.Addr().(*net.TCPAddr).Port)
+
+	maxPfx := uint32(prefixCount + 100)
+	instance, err := box.New(box.Options{
+		Context: include.Context(context.Background()),
+		Options: option.Options{
+			Log: &option.LogOptions{Disabled: true},
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-stalled",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							Prefixes:         makeBulkTestPrefixes(prefixCount),
+							MaxPrefixes:      &maxPfx,
+							HoldTime:         durationPtr(time.Duration(holdTime) * time.Second),
+							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+							IdleHoldTime:     badoption.Duration(500 * time.Millisecond),
+						},
+						Peers: []option.BGPPeerOptions{
+							{
+								RemoteAddress: addrPtr("127.0.0.1"),
+								RemotePort:    peerPort,
+								RemoteAS:      65002,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, instance.Start())
+	t.Cleanup(func() { _ = instance.Close() })
+
+	conn, err := lis.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Complete OPEN + KEEPALIVE, then stop reading while sing-box streams bulk
+	// prefixes to fill the loopback TCP send buffer.
+	msg, err := readRawBGPMessage(conn, 3*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, bgpMsgOpen, msg.msgType)
+	require.NoError(t, writeRawBGPMessage(conn, bgpMsgOpen, encodeRawBGPOpen(65002, holdTime, [4]byte{192, 0, 2, 254})))
+
+	msg, err = readRawBGPMessage(conn, 3*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, bgpMsgKeepAlive, msg.msgType)
+	require.NoError(t, writeRawBGPMessage(conn, bgpMsgKeepAlive, nil))
+
+	// Allow sing-box to fill the loopback TCP send buffer and block in WriteUpdate.
+	time.Sleep(300 * time.Millisecond)
+	return instance, conn
+}
+
+func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
+	// 250,000 /24 prefixes (~1 MB on the wire) reliably saturate macOS/Linux
+	// loopback TCP buffers when the peer stops calling Read.
+	const bulkCount = 250000
+
+	t.Run("Box.Close completes promptly on stalled peer with hold_time=0", func(t *testing.T) {
+		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- instance.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			<-closeDone
+			t.Fatal("instance.Close() hung >2s on stalled peer with hold_time=0")
+		}
+	})
+
+	t.Run("Box.Close completes promptly on stalled peer with hold_time=3s", func(t *testing.T) {
+		instance, conn := startStalledRawPeer(t, 3, bulkCount)
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- instance.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			<-closeDone
+			t.Fatal("instance.Close() hung >2s on stalled peer with hold_time=3s")
+		}
+	})
+
+	t.Run("stalled peer sending malformed header disconnects promptly", func(t *testing.T) {
+		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+
+		bad := make([]byte, 19)
+		bad[17] = 19
+		bad[18] = bgpMsgKeepAlive
+		_, err := conn.Write(bad)
+		require.NoError(t, err)
+
+		// Drain buffered bytes until the server closes the TCP connection.
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		buf := make([]byte, 64*1024)
+		for {
+			_, readErr := conn.Read(buf)
+			if readErr != nil {
+				assert.ErrorIs(t, readErr, io.EOF)
+				break
+			}
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- instance.Close() }()
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("instance.Close() hung >2s after malformed header teardown")
+		}
+	})
+
+	t.Run("stalled peer sending duplicate OPEN disconnects promptly", func(t *testing.T) {
+		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+
+		require.NoError(t, writeRawBGPMessage(conn, bgpMsgOpen, encodeRawBGPOpen(65002, 0, [4]byte{192, 0, 2, 254})))
+
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		buf := make([]byte, 64*1024)
+		for {
+			_, readErr := conn.Read(buf)
+			if readErr != nil {
+				assert.ErrorIs(t, readErr, io.EOF)
+				break
+			}
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- instance.Close() }()
+		select {
+		case err := <-closeDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("instance.Close() hung >2s after duplicate OPEN teardown")
+		}
+	})
+}
+
+func TestBGPService_SimultaneousOpenCollisionRaceFree(t *testing.T) {
+	cases := []struct {
+		name     string
+		localID  string
+		remoteID string
+	}{
+		{name: "local_dominant", localID: "192.0.2.20", remoteID: "192.0.2.10"},
+		{name: "remote_dominant", localID: "192.0.2.10", remoteID: "192.0.2.20"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sbListenPort := reserveTCPPort(t)
+			peerLis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			peerPort := uint16(peerLis.Addr().(*net.TCPAddr).Port)
+
+			newTestBox(t, option.Options{
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-collision",
+						Options: &option.BGPServiceOptions{
+							RouterID:   addrPtr(tc.localID),
+							LocalAS:    65001,
+							Listen:     addrPtr("127.0.0.1"),
+							ListenPort: sbListenPort,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+								HoldTime:         durationPtr(30 * time.Second),
+								ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+								IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+							},
+							Peers: []option.BGPPeerOptions{
+								{
+									RemoteAddress: addrPtr("127.0.0.1"),
+									RemotePort:    peerPort,
+									RemoteAS:      65002,
+								},
+							},
+						},
+					},
+				},
+			})
+
+			remoteSrv, err := corebgp.NewServer(netip.MustParseAddr(tc.remoteID))
+			require.NoError(t, err)
+			plugin := newTestPeerPlugin(true, false)
+			require.NoError(t, remoteSrv.AddPeer(corebgp.PeerConfig{
+				RemoteAddress: netip.MustParseAddr("127.0.0.1"),
+				LocalAS:       65002,
+				RemoteAS:      65001,
+			}, plugin,
+				corebgp.WithPort(int(sbListenPort)),
+				corebgp.WithHoldTime(30),
+				corebgp.WithConnectRetryTime(100*time.Millisecond),
+				corebgp.WithIdleHoldTime(20*time.Millisecond),
+			))
+			doneCh := make(chan struct{})
+			go func() {
+				defer close(doneCh)
+				_ = remoteSrv.Serve([]net.Listener{peerLis})
+			}()
+			t.Cleanup(func() {
+				remoteSrv.Close()
+				<-doneCh
+			})
+
+			require.Eventually(t, func() bool {
+				plugin.mu.Lock()
+				defer plugin.mu.Unlock()
+				return plugin.ipv4EoRCount >= 1
+			}, 5*time.Second, 20*time.Millisecond, "simultaneous-open session must converge to EoR")
+			assert.Equal(t, []string{"198.51.100.0/24"}, plugin.ipv4Prefixes())
+		})
+	}
+}
