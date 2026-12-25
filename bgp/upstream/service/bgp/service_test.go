@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -1689,5 +1690,60 @@ func TestBGPService_SimultaneousOpenCollisionRaceFree(t *testing.T) {
 			}, 5*time.Second, 20*time.Millisecond, "simultaneous-open session must converge to EoR")
 			assert.Equal(t, []string{"198.51.100.0/24"}, plugin.ipv4Prefixes())
 		})
+	}
+}
+
+func TestBGPService_RollbackClosesListenerUnderSingleThread(t *testing.T) {
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	for i := 0; i < 5; i++ {
+		port := reserveTCPPort(t)
+		instance, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-1",
+						Options: &option.BGPServiceOptions{
+							RouterID:   addrPtr("192.0.2.1"),
+							LocalAS:    65001,
+							Listen:     addrPtr("127.0.0.1"),
+							ListenPort: port,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+							},
+							Peers: []option.BGPPeerOptions{
+								{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002, Passive: true},
+							},
+						},
+					},
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-2",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.2"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0")},
+							},
+							Peers: []option.BGPPeerOptions{
+								{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002},
+							},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		err = instance.Start()
+		require.ErrorIs(t, err, bgp.ErrDefaultRouteDisallowed)
+		_ = instance.Close()
+
+		lis, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
+		require.NoError(t, err, "iteration %d: rollback must close bgp-1 listener", i)
+		_ = lis.Close()
 	}
 }

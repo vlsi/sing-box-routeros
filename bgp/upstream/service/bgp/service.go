@@ -303,7 +303,7 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 		if err != nil {
 			return E.Cause(err, "listen BGP on ", s.listenAddr)
 		}
-		listeners = append(listeners, lis)
+		listeners = append(listeners, newRetryingListener(lis, s.logger))
 		s.logger.Info("BGP listening on ", lis.Addr())
 	}
 
@@ -319,9 +319,80 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 	scope.Add(func() error {
 		server.Close()
 		<-serveDone
+		for _, lis := range listeners {
+			_ = lis.Close()
+		}
 		return nil
 	})
 	return nil
+}
+
+type retryingListener struct {
+	net.Listener
+	logger    log.ContextLogger
+	closeCh   chan struct{}
+	closeOnce sync.Once
+}
+
+func newRetryingListener(lis net.Listener, logger log.ContextLogger) *retryingListener {
+	return &retryingListener{
+		Listener: lis,
+		logger:   logger,
+		closeCh:  make(chan struct{}),
+	}
+}
+
+func isTransientAcceptError(err error) bool {
+	if errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	//nolint:staticcheck
+	return errors.As(err, &netErr) && (netErr.Temporary() || netErr.Timeout())
+}
+
+func (r *retryingListener) Accept() (net.Conn, error) {
+	var delay time.Duration
+	for {
+		conn, err := r.Listener.Accept()
+		if err == nil {
+			return conn, nil
+		}
+		select {
+		case <-r.closeCh:
+			return nil, err
+		default:
+		}
+		if !isTransientAcceptError(err) {
+			return nil, err
+		}
+		if delay == 0 {
+			delay = 5 * time.Millisecond
+		} else {
+			delay = min(2*delay, time.Second)
+		}
+		if r.logger != nil {
+			r.logger.Warn("BGP listener accept failed (retrying in ", delay, "): ", err)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-r.closeCh:
+			timer.Stop()
+			return nil, net.ErrClosed
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *retryingListener) Close() error {
+	r.closeOnce.Do(func() {
+		close(r.closeCh)
+	})
+	return r.Listener.Close()
 }
 
 func (s *Service) onRuleSetUpdated(tag string) {
