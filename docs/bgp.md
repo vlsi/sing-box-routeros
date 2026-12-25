@@ -9,8 +9,7 @@ The implementation is structured as an upstream-ready service package under `bgp
 - `option/bgp.go`: configuration structs (`BGPServiceOptions`, `BGPAnnouncementOptions`, `BGPPeerOptions`), compatible with `sing-box check`, `sing-box format`, and `sing-box schema`.
 - `include/bgp.go` and `include/bgp_stub.go`: build-tag registration (`with_bgp` / `!with_bgp`), matching upstream optional services such as `with_usbip`.
 - `service/bgp/`: BGP speaker service, RFC 4271/4760/4724/6793 UPDATE wire packer, compact prefix snapshot and delta diffing, socket options (`bind_interface`, `routing_mark`, `ttl`, Linux `md5_password`), unit tests, real-peer integration tests, and isolated-process memory measurements.
-- `bgp/upstream/patch/sing-box-v1.14.11.patch`: 5-line diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`).
-- `bgp/upstream/patch/corebgp-v0.8.5.patch`: minimal upstream-ready FSM fix against `jwhited/corebgp` `v0.8.5` (`fsm.go`) that synchronizes keepalive manager shutdown (`<-kaManagerDoneCh`) before FSM reuse on reconnect and implements RFC 4271 section 8.2.2 zero-hold-time timer handling (nil-safe timer channels and clean timer stop/reset across `openSent`, `openConfirm`, and `established`). During build preparation (`bgp/prepare-source.sh`, also run by `Dockerfile.bgp`), `corebgp` `v0.8.5` is copied into the ephemeral build tree under `third_party/corebgp`, patched there, and wired via a local `go.mod` `replace` directive without modifying Go's module cache.
+- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`) that registers the `bgp` service and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac` (branch `vlsi/fixes`, commit `4dca694abaac55ce6f83f6acc06c70c3a853e90a`), which adds keepalive manager shutdown synchronization on reconnect (`jwhited/corebgp#70`) and RFC 4271 section 8.2.2 zero-hold-time timer handling.
 
 ### Why `corebgp`
 
@@ -104,19 +103,19 @@ All fields below can be set at the service level as defaults and overridden on a
 2. **4-octet ASN required**: `corebgp` requires peers to advertise the RFC 6793 4-octet AS capability in `OPEN`. Modern speakers (RouterOS v6/v7, FRR, BIRD, GoBGP, IOS-XR, Junos) enable this by default.
 3. **No Route Refresh (RFC 2918) or Graceful Restart helper**: the service does not advertise Route Refresh or Graceful Restart capabilities; reconnecting peers receive a full table sync and End-of-RIB automatically.
 4. **Build tags compared to official musl release**: the source build uses `release/DEFAULT_BUILD_TAGS_OTHERS` plus `with_bgp` with `CGO_ENABLED=0` (fully static Linux ARM64 ELF). It omits `with_naive_outbound`, which requires the Chromium `cronet-go` C toolchain.
-5. **Upstream `corebgp` patch dependency**: until [corebgp-v0.8.5.patch](../bgp/upstream/patch/corebgp-v0.8.5.patch) is merged and released upstream in `jwhited/corebgp`, upstreaming `service/bgp` to `SagerNet/sing-box` should target the patched `corebgp` release (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
+5. **Upstream `corebgp` fork dependency**: until the keepalive manager shutdown race fix (`jwhited/corebgp#70`) and zero-hold-time timer fix are merged and released upstream in `jwhited/corebgp`, this build pins `github.com/jwhited/corebgp` via a Go `replace` directive to `github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac` (`vlsi/fixes`). Upstreaming `service/bgp` to `SagerNet/sing-box` should target the upstream `corebgp` release containing those fixes (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
 
 ## Reproducible build and tests
 
 Standard build (`Dockerfile` / `./build-image.sh`) is unchanged.
 
-Run stub build check, Linux ARM64 cross-compile check, patched `corebgp` tests, and the full BGP unit and local-peer integration suite under `-race`:
+Run stub build check, Linux ARM64 cross-compile check, `corebgp` fork tests, and the full BGP unit and local-peer integration suite under `-race`:
 
 ```sh
 ./bgp/test.sh
 ```
 
-Set `SING_BOX_SRC=/path/to/SagerNet/sing-box` to reuse a local upstream checkout (read-only via `git archive v1.14.11`) instead of cloning from GitHub, `COREBGP_SRC=/path/to/jwhited/corebgp` to source `corebgp` `v0.8.5` from a local git clone instead of `go mod download`, and optionally `SING_BOX_BGP_TEST_SRS=/path/to/geoip.srs` to verify a full round-trip against a real `.srs` file.
+Set `SING_BOX_SRC=/path/to/SagerNet/sing-box` to reuse a local upstream checkout (read-only via `git archive v1.14.11`) instead of cloning from GitHub, and optionally `SING_BOX_BGP_TEST_SRS=/path/to/geoip.srs` to verify a full round-trip against a real `.srs` file.
 
 Build a reproducible static Linux ARM64 binary (default `GOOS=linux GOARCH=arm64 CGO_ENABLED=0`):
 

@@ -42,25 +42,3 @@ cp "$script_dir/upstream/include/bgp.go" "$out_dir/include/bgp.go"
 cp "$script_dir/upstream/include/bgp_stub.go" "$out_dir/include/bgp_stub.go"
 mkdir -p "$out_dir/service/bgp"
 cp "$script_dir/upstream/service/bgp/"*.go "$out_dir/service/bgp/"
-
-# Stage a writable copy of corebgp inside the build tree without modifying
-# Go's shared module cache, apply the minimal upstream FSM fix, and wire a
-# local replace directive in the ephemeral build directory's go.mod.
-corebgp_dst="$out_dir/third_party/corebgp"
-mkdir -p "$corebgp_dst"
-if [ -n "${COREBGP_SRC:-}" ]; then
-    actual_corebgp=$(git -C "$COREBGP_SRC" rev-parse "${COREBGP_TAG}^{commit}")
-    if [ "$actual_corebgp" != "$COREBGP_COMMIT" ]; then
-        echo "Expected corebgp ${COREBGP_TAG} commit ${COREBGP_COMMIT} in ${COREBGP_SRC}, found ${actual_corebgp}" >&2
-        exit 1
-    fi
-    git -C "$COREBGP_SRC" archive "$COREBGP_TAG" | tar -x -C "$corebgp_dst"
-else
-    (cd "$out_dir" && go mod download "github.com/jwhited/corebgp@${COREBGP_TAG}")
-    corebgp_cached=$(cd "$out_dir" && go list -m -f '{{.Dir}}' github.com/jwhited/corebgp)
-    cp -R "$corebgp_cached/." "$corebgp_dst/"
-    chmod -R u+w "$corebgp_dst"
-fi
-
-patch -d "$corebgp_dst" -p1 -s < "$script_dir/upstream/patch/corebgp-v${COREBGP_VERSION}.patch"
-(cd "$out_dir" && go mod edit -replace "github.com/jwhited/corebgp=./third_party/corebgp")

@@ -17,7 +17,7 @@ trap 'rm -rf "$work_dir"' EXIT
     echo "=== Verify Linux ARM64 cross-compile (with_bgp) ==="
     CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags with_bgp ./service/bgp ./include ./option
 
-    echo "=== Run patched corebgp tests with race detector ==="
+    echo "=== Run corebgp fork tests with race detector ==="
     go test -race -v -shuffle=on -count=1 github.com/jwhited/corebgp
 
     echo "=== Run full BGP unit and local-peer integration tests with race detector ==="
