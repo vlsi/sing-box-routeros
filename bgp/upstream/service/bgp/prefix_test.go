@@ -149,14 +149,32 @@ func TestBuildPrefixSnapshot_RejectsDisallowedPrefixes(t *testing.T) {
 		assert.Equal(t, []string{"::/0"}, ipv6Strings(snap.ipv6))
 	})
 
-	t.Run("ipv4 multicast refused", func(t *testing.T) {
-		_, err := buildPrefixSnapshot(nil, []netip.Prefix{netip.MustParsePrefix("224.0.0.0/4")}, nil, nil, defaultTestPolicy())
-		assert.ErrorIs(t, err, ErrUnexpectedPrefix)
+	t.Run("ipv4 multicast and covering supernets refused", func(t *testing.T) {
+		for _, cidr := range []string{"224.0.0.0/4", "224.0.0.0/24", "192.0.0.0/2", "128.0.0.0/1"} {
+			t.Run(cidr, func(t *testing.T) {
+				_, err := buildPrefixSnapshot(nil, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil, defaultTestPolicy())
+				assert.ErrorIs(t, err, ErrUnexpectedPrefix)
+			})
+		}
 	})
 
-	t.Run("ipv6 multicast refused", func(t *testing.T) {
-		_, err := buildPrefixSnapshot(nil, []netip.Prefix{netip.MustParsePrefix("ff00::/8")}, nil, nil, defaultTestPolicy())
-		assert.ErrorIs(t, err, ErrUnexpectedPrefix)
+	t.Run("ipv6 multicast and covering supernets refused", func(t *testing.T) {
+		for _, cidr := range []string{"ff00::/8", "ff02::/16", "f000::/4", "fe00::/7"} {
+			t.Run(cidr, func(t *testing.T) {
+				_, err := buildPrefixSnapshot(nil, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil, defaultTestPolicy())
+				assert.ErrorIs(t, err, ErrUnexpectedPrefix)
+			})
+		}
+	})
+
+	t.Run("adjacent non-overlapping boundaries accepted", func(t *testing.T) {
+		snap, err := buildPrefixSnapshot(nil, []netip.Prefix{
+			netip.MustParsePrefix("192.0.0.0/3"),
+			netip.MustParsePrefix("fe00::/8"),
+		}, nil, nil, defaultTestPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"192.0.0.0/3"}, ipv4Strings(snap.ipv4))
+		assert.Equal(t, []string{"fe00::/8"}, ipv6Strings(snap.ipv6))
 	})
 
 	t.Run("ipv4 prefix shorter than min refused", func(t *testing.T) {

@@ -27,9 +27,12 @@ var (
 	// ErrPrefixLengthOutOfRange indicates a prefix length falls outside the
 	// configured minimum or maximum prefix length bounds.
 	ErrPrefixLengthOutOfRange = errors.New("prefix length out of configured range")
-	// ErrUnexpectedPrefix indicates a non-unicast or invalid prefix cannot be
-	// announced in unicast BGP.
-	ErrUnexpectedPrefix = errors.New("unexpected non-unicast prefix")
+	// ErrUnexpectedPrefix indicates an invalid prefix or a non-default prefix
+	// that overlaps an IPv4 (224.0.0.0/4) or IPv6 (ff00::/8) multicast range.
+	ErrUnexpectedPrefix = errors.New("unexpected invalid or multicast-overlapping prefix")
+
+	ipv4MulticastPrefix = netip.MustParsePrefix("224.0.0.0/4")
+	ipv6MulticastPrefix = netip.MustParsePrefix("ff00::/8")
 )
 
 // ipv4Prefix stores an IPv4 CIDR in 5 pointer-free bytes so the Go garbage
@@ -111,15 +114,14 @@ func (p prefixPolicy) validatePrefix(prefix netip.Prefix) error {
 	if !prefix.IsValid() {
 		return fmt.Errorf("%w: invalid prefix", ErrUnexpectedPrefix)
 	}
-	addr := prefix.Addr()
-	if addr.IsMulticast() {
-		return fmt.Errorf("%w: %s", ErrUnexpectedPrefix, prefix)
-	}
 	bits := uint8(prefix.Bits())
 	if bits == 0 && !p.allowDefaultRoute {
 		return fmt.Errorf("%w: %s (set allow_default_route to true to allow)", ErrDefaultRouteDisallowed, prefix)
 	}
-	if addr.Is4() {
+	if bits > 0 && (prefix.Overlaps(ipv4MulticastPrefix) || prefix.Overlaps(ipv6MulticastPrefix)) {
+		return fmt.Errorf("%w: %s", ErrUnexpectedPrefix, prefix)
+	}
+	if prefix.Addr().Is4() {
 		if bits < p.minIPv4Bits || bits > p.maxIPv4Bits {
 			return fmt.Errorf("%w: %s (allowed /%d../%d by min_ipv4_prefix_length and max_ipv4_prefix_length)", ErrPrefixLengthOutOfRange, prefix, p.minIPv4Bits, p.maxIPv4Bits)
 		}
