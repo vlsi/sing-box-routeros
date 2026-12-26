@@ -2202,3 +2202,86 @@ func TestBGPService_MultiPeerSharedAndIsolatedGroups(t *testing.T) {
 		assert.Equal(t, 1, bAnnounces, "unrelated group reload must not re-announce peerB routes")
 	})
 }
+
+func TestBGPService_PassivePeerRejectsOutboundOnlyOptions(t *testing.T) {
+	rejected := []struct {
+		name    string
+		wantOpt string
+		mutate  func(p *option.BGPPeerOptions)
+	}{
+		{name: "remote_port", wantOpt: "remote_port", mutate: func(p *option.BGPPeerOptions) { p.RemotePort = 1790 }},
+		{name: "ttl", wantOpt: "ttl", mutate: func(p *option.BGPPeerOptions) { p.TTL = 1 }},
+		{name: "bind_interface", wantOpt: "bind_interface", mutate: func(p *option.BGPPeerOptions) { p.BindInterface = "eth0" }},
+		{name: "routing_mark", wantOpt: "routing_mark", mutate: func(p *option.BGPPeerOptions) { p.RoutingMark = 100 }},
+		{name: "connect_retry_time", wantOpt: "connect_retry_time", mutate: func(p *option.BGPPeerOptions) { p.ConnectRetryTime = badoption.Duration(2 * time.Second) }},
+	}
+
+	for _, tc := range rejected {
+		t.Run("rejects peer "+tc.name, func(t *testing.T) {
+			peer := option.BGPPeerOptions{
+				RemoteAddress: addrPtr("127.0.0.1"),
+				RemoteAS:      65002,
+				Passive:       true,
+			}
+			tc.mutate(&peer)
+			_, err := box.New(box.Options{
+				Context: include.Context(context.Background()),
+				Options: option.Options{
+					Log: &option.LogOptions{Disabled: true},
+					Services: []option.Service{
+						{
+							Type: C.TypeBGP,
+							Tag:  "bgp-passive-bad",
+							Options: &option.BGPServiceOptions{
+								RouterID:   addrPtr("192.0.2.1"),
+								LocalAS:    65001,
+								Listen:     addrPtr("127.0.0.1"),
+								ListenPort: 1790,
+								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+									Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+								},
+								Peers: []option.BGPPeerOptions{peer},
+							},
+						},
+					},
+				},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantOpt)
+		})
+	}
+
+	t.Run("accepts passive peer when service sets bind_interface and connect_retry_time", func(t *testing.T) {
+		_, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-passive-ok",
+						Options: &option.BGPServiceOptions{
+							RouterID:      addrPtr("192.0.2.1"),
+							LocalAS:       65001,
+							Listen:        addrPtr("127.0.0.1"),
+							ListenPort:    1790,
+							BindInterface: "lo0",
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+								ConnectRetryTime: badoption.Duration(2 * time.Second),
+							},
+							Peers: []option.BGPPeerOptions{
+								{
+									RemoteAddress: addrPtr("127.0.0.1"),
+									RemoteAS:      65002,
+									Passive:       true,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		assert.NoError(t, err)
+	})
+}

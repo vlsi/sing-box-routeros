@@ -78,9 +78,9 @@ All fields below can be set at the service level as defaults and overridden on a
 | `remote_as` | uint32 | required | Expected peer ASN (`> 0`). |
 | `local_as` | uint32 | service `local_as` | Per-peer local ASN override. |
 | `local_address` | IP string | unset | Source IP for outbound dials and destination IP check for inbound connections. Must match `remote_address` IP family. |
-| `passive` | bool | `false` | When `true`, does not dial out and accepts only inbound connections. Requires `listen` or `listen_port`. |
+| `passive` | bool | `false` | When `true`, does not dial out and accepts only inbound connections. Requires `listen` or `listen_port`; peer-level outbound-only options (`remote_port`, `ttl`, `bind_interface`, `routing_mark`, `connect_retry_time`) are rejected. |
 | `md5_password` | string | unset | Linux TCP MD5 signature (`RFC 2385`, up to 80 bytes). Rejected on non-Linux platforms. |
-| `ttl` | uint8 | unset | Sets `IP_TTL` / `IPV6_UNICAST_HOPS` on outbound TCP sockets (for example, `1` for direct eBGP or `255` for GTSM). |
+| `ttl` | uint8 | unset | Sets `IP_TTL` / `IPV6_UNICAST_HOPS` on outbound dialed TCP sockets (for example, `1` for direct eBGP or `255` so a remote peer can enable GTSM). Does not enforce inbound RFC 5082 `IP_MINTTL` / `IPV6_MINHOPCOUNT` checks or apply to passive/inbound sockets. Supported on Linux, macOS, and BSD; rejected on other platforms such as Windows. |
 | `bind_interface` | string | service `bind_interface` | Per-peer outbound interface binding. |
 | `routing_mark` | uint32 / hex | service `routing_mark` | Per-peer Linux `SO_MARK`. |
 

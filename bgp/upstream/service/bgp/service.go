@@ -509,6 +509,30 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 		}
 	}
 
+	if peer.Passive {
+		var outboundOnly []string
+		if peer.RemotePort != 0 {
+			outboundOnly = append(outboundOnly, "remote_port")
+		}
+		if peer.TTL > 0 {
+			outboundOnly = append(outboundOnly, "ttl")
+		}
+		if peer.BindInterface != "" {
+			outboundOnly = append(outboundOnly, "bind_interface")
+		}
+		if peer.RoutingMark > 0 {
+			outboundOnly = append(outboundOnly, "routing_mark")
+		}
+		if peer.ConnectRetryTime != 0 {
+			outboundOnly = append(outboundOnly, "connect_retry_time")
+		}
+		if len(outboundOnly) > 0 {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New(
+				"passive peer cannot set outbound-only option(s): ", strings.Join(outboundOnly, ", "),
+			)
+		}
+	}
+
 	remotePort := peer.RemotePort
 	if remotePort == 0 {
 		remotePort = defaultBGPPort
