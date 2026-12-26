@@ -1,0 +1,45 @@
+{
+  "route": {
+    "rule_set": [
+      {
+        "type": "local",
+        "tag": "geoip-example",
+        "format": "binary",
+        "path": "/etc/sing-box/rules/geoip-example.srs"
+      }
+    ],
+    "rules": [
+      {
+        "rule_set": ["geoip-example"],
+        "outbound": "direct"
+      }
+    ]
+  },
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "services": [
+    {
+      "type": "bgp",
+      "tag": "bgp-announce",
+      "router_id": "192.0.2.2",
+      "local_as": 65002,
+      "rule_set": ["geoip-example"],
+      "prefixes": ["198.18.0.0/15"],
+      "exclude_prefixes": ["192.0.2.0/24"],
+      "next_hop": "192.0.2.2",
+      "communities": ["65002:100", "no-export"],
+      "max_prefixes": 25000,
+      "hold_time": "90s",
+      "peers": [
+        {
+          "remote_address": "192.0.2.1",
+          "remote_as": 65001
+        }
+      ]
+    }
+  ]
+}
