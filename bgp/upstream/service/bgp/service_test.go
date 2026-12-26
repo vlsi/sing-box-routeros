@@ -2015,3 +2015,190 @@ func TestBGPService_IPv6NextHopRejectsLinkLocalAndZone(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func startPassiveLocalPeerOnAddr(t *testing.T, listenAddr, routerID string, localAS, remoteAS uint32, ipv4, ipv6 bool) *localBGPPeer {
+	t.Helper()
+	lis, err := net.Listen("tcp", net.JoinHostPort(listenAddr, "0"))
+	require.NoError(t, err)
+	actualPort := uint16(lis.Addr().(*net.TCPAddr).Port)
+
+	srv, err := corebgp.NewServer(netip.MustParseAddr(routerID))
+	require.NoError(t, err)
+
+	plugin := newTestPeerPlugin(ipv4, ipv6)
+	require.NoError(t, srv.AddPeer(corebgp.PeerConfig{
+		RemoteAddress: netip.MustParseAddr(listenAddr),
+		LocalAS:       localAS,
+		RemoteAS:      remoteAS,
+	}, plugin, corebgp.WithPassive(), corebgp.WithHoldTime(30)))
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_ = srv.Serve([]net.Listener{lis})
+	}()
+
+	peer := &localBGPPeer{
+		server: srv,
+		port:   actualPort,
+		doneCh: doneCh,
+		plugin: plugin,
+	}
+	t.Cleanup(peer.close)
+	return peer
+}
+
+func TestBGPService_MultiPeerSharedAndIsolatedGroups(t *testing.T) {
+	t.Run("peers with identical policy share updates on initial sync and reload", func(t *testing.T) {
+		dir := t.TempDir()
+		rsPath := filepath.Join(dir, "shared.json")
+		writeJSONRuleSet(t, rsPath, "10.0.0.0/24")
+
+		peer1 := startPassiveLocalPeerOnAddr(t, "127.0.0.1", "192.0.2.201", 65002, 65001, true, false)
+		peer2 := startPassiveLocalPeerOnAddr(t, "::1", "192.0.2.202", 65003, 65001, true, false)
+
+		newTestBox(t, option.Options{
+			Route: &option.RouteOptions{
+				RuleSet: []option.RuleSet{
+					{
+						Type:   C.RuleSetTypeLocal,
+						Tag:    badoption.Listable[string]{"shared"},
+						Format: C.RuleSetFormatSource,
+						LocalOptions: option.LocalRuleSet{
+							Path: rsPath,
+						},
+					},
+				},
+			},
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-multi-shared",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							RuleSet:          badoption.Listable[string]{"shared"},
+							Families:         badoption.Listable[string]{"ipv4"},
+							NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1")},
+							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+						},
+						Peers: []option.BGPPeerOptions{
+							{RemoteAddress: addrPtr("127.0.0.1"), RemotePort: peer1.port, RemoteAS: 65002},
+							{RemoteAddress: addrPtr("::1"), RemotePort: peer2.port, RemoteAS: 65003},
+						},
+					},
+				},
+			},
+		})
+
+		for name, p := range map[string]*localBGPPeer{"peer1": peer1, "peer2": peer2} {
+			require.Eventually(t, func() bool {
+				p.plugin.mu.Lock()
+				defer p.plugin.mu.Unlock()
+				return p.plugin.ipv4EoRCount >= 1
+			}, 5*time.Second, 20*time.Millisecond, "%s initial EoR", name)
+			assert.Equal(t, []string{"10.0.0.0/24"}, p.plugin.ipv4Prefixes(), name)
+		}
+
+		writeJSONRuleSet(t, rsPath, "10.0.0.0/24", "10.2.0.0/24")
+		for name, p := range map[string]*localBGPPeer{"peer1": peer1, "peer2": peer2} {
+			require.Eventually(t, func() bool {
+				return slices.Equal(p.plugin.ipv4Prefixes(), []string{"10.0.0.0/24", "10.2.0.0/24"})
+			}, 5*time.Second, 20*time.Millisecond, "%s reload update", name)
+		}
+	})
+
+	t.Run("reloading one rule_set updates only the group referencing it", func(t *testing.T) {
+		dir := t.TempDir()
+		rsA := filepath.Join(dir, "a.json")
+		rsB := filepath.Join(dir, "b.json")
+		writeJSONRuleSet(t, rsA, "10.10.0.0/24")
+		writeJSONRuleSet(t, rsB, "10.20.0.0/24")
+
+		peerA := startPassiveLocalPeerOnAddr(t, "127.0.0.1", "192.0.2.211", 65002, 65001, true, false)
+		peerB := startPassiveLocalPeerOnAddr(t, "::1", "192.0.2.212", 65003, 65001, true, false)
+
+		newTestBox(t, option.Options{
+			Route: &option.RouteOptions{
+				RuleSet: []option.RuleSet{
+					{
+						Type:   C.RuleSetTypeLocal,
+						Tag:    badoption.Listable[string]{"rs-a"},
+						Format: C.RuleSetFormatSource,
+						LocalOptions: option.LocalRuleSet{
+							Path: rsA,
+						},
+					},
+					{
+						Type:   C.RuleSetTypeLocal,
+						Tag:    badoption.Listable[string]{"rs-b"},
+						Format: C.RuleSetFormatSource,
+						LocalOptions: option.LocalRuleSet{
+							Path: rsB,
+						},
+					},
+				},
+			},
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-multi-isolated",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							Families:         badoption.Listable[string]{"ipv4"},
+							NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1")},
+							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+						},
+						Peers: []option.BGPPeerOptions{
+							{
+								RemoteAddress: addrPtr("127.0.0.1"),
+								RemotePort:    peerA.port,
+								RemoteAS:      65002,
+								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+									RuleSet: badoption.Listable[string]{"rs-a"},
+								},
+							},
+							{
+								RemoteAddress: addrPtr("::1"),
+								RemotePort:    peerB.port,
+								RemoteAS:      65003,
+								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+									RuleSet: badoption.Listable[string]{"rs-b"},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+
+		require.Eventually(t, func() bool {
+			peerA.plugin.mu.Lock()
+			aReady := peerA.plugin.ipv4EoRCount >= 1
+			peerA.plugin.mu.Unlock()
+			peerB.plugin.mu.Lock()
+			bReady := peerB.plugin.ipv4EoRCount >= 1
+			peerB.plugin.mu.Unlock()
+			return aReady && bReady
+		}, 5*time.Second, 20*time.Millisecond)
+		assert.Equal(t, []string{"10.10.0.0/24"}, peerA.plugin.ipv4Prefixes())
+		assert.Equal(t, []string{"10.20.0.0/24"}, peerB.plugin.ipv4Prefixes())
+
+		// Reload rs-a only; peerA converges while peerB's counts stay unchanged.
+		writeJSONRuleSet(t, rsA, "10.11.0.0/24")
+		require.Eventually(t, func() bool {
+			return slices.Equal(peerA.plugin.ipv4Prefixes(), []string{"10.11.0.0/24"})
+		}, 5*time.Second, 20*time.Millisecond)
+
+		assert.Equal(t, []string{"10.20.0.0/24"}, peerB.plugin.ipv4Prefixes())
+		peerB.plugin.mu.Lock()
+		bAnnounces := peerB.plugin.ipv4Announces[netip.MustParsePrefix("10.20.0.0/24")]
+		peerB.plugin.mu.Unlock()
+		assert.Equal(t, 1, bAnnounces, "unrelated group reload must not re-announce peerB routes")
+	})
+}

@@ -454,9 +454,13 @@ func (g announcementGroupSpec) cacheKey() string {
 		g.policy.maxPrefixes, g.policy.minIPv4Bits, g.policy.maxIPv4Bits,
 		g.policy.minIPv6Bits, g.policy.maxIPv6Bits)
 	b.WriteString("inc=")
-	b.WriteString(strings.Join(g.includeTags, ","))
+	for _, tag := range g.includeTags {
+		fmt.Fprintf(&b, "%d:%s,", len(tag), tag)
+	}
 	b.WriteString(";exc=")
-	b.WriteString(strings.Join(g.excludeTags, ","))
+	for _, tag := range g.excludeTags {
+		fmt.Fprintf(&b, "%d:%s,", len(tag), tag)
+	}
 	b.WriteString(";pinc=")
 	for i, p := range g.includeStatic {
 		if i > 0 {

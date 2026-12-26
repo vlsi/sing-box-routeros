@@ -3,6 +3,7 @@
 package bgp
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -11,6 +12,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	"github.com/jwhited/corebgp"
 	"github.com/stretchr/testify/assert"
@@ -179,5 +184,149 @@ func TestValidateMD5PasswordLength(t *testing.T) {
 		err := validateMD5Password(strings.Repeat("a", 81), true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "80")
+	})
+}
+
+func TestAnnouncementGroupDeduplicationAndTagCollisionSafety(t *testing.T) {
+	newSvc := func(t *testing.T, peers []option.BGPPeerOptions) *Service {
+		t.Helper()
+		rid := badoption.Addr(netip.MustParseAddr("192.0.2.1"))
+		svc, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-test", option.BGPServiceOptions{
+			RouterID: &rid,
+			LocalAS:  65001,
+			Peers:    peers,
+		})
+		require.NoError(t, err)
+		return svc.(*Service)
+	}
+	peerAddr := func(s string) *badoption.Addr {
+		a := badoption.Addr(netip.MustParseAddr(s))
+		return &a
+	}
+
+	t.Run("comma in include rule_set tag does not collide with two tags", func(t *testing.T) {
+		svc := newSvc(t, []option.BGPPeerOptions{
+			{
+				RemoteAddress:          peerAddr("192.0.2.10"),
+				RemoteAS:               65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{RuleSet: badoption.Listable[string]{"a,b"}},
+			},
+			{
+				RemoteAddress:          peerAddr("192.0.2.11"),
+				RemoteAS:               65003,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{RuleSet: badoption.Listable[string]{"a", "b"}},
+			},
+		})
+		assert.Len(t, svc.groups, 2)
+		assert.Equal(t, []string{"a", "a,b", "b"}, svc.ruleSetTags)
+	})
+
+	t.Run("comma in exclude_rule_set tag does not collide with two tags", func(t *testing.T) {
+		svc := newSvc(t, []option.BGPPeerOptions{
+			{
+				RemoteAddress: peerAddr("192.0.2.10"),
+				RemoteAS:      65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					RuleSet:        badoption.Listable[string]{"inc"},
+					ExcludeRuleSet: badoption.Listable[string]{"x,y"},
+				},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.11"),
+				RemoteAS:      65003,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					RuleSet:        badoption.Listable[string]{"inc"},
+					ExcludeRuleSet: badoption.Listable[string]{"x", "y"},
+				},
+			},
+		})
+		assert.Len(t, svc.groups, 2)
+		assert.Equal(t, []string{"inc", "x", "x,y", "y"}, svc.ruleSetTags)
+	})
+
+	t.Run("delimiter in include tag does not collide with include plus exclude", func(t *testing.T) {
+		svc := newSvc(t, []option.BGPPeerOptions{
+			{
+				RemoteAddress:          peerAddr("192.0.2.10"),
+				RemoteAS:               65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{RuleSet: badoption.Listable[string]{"a;exc=b"}},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.11"),
+				RemoteAS:      65003,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					RuleSet:        badoption.Listable[string]{"a"},
+					ExcludeRuleSet: badoption.Listable[string]{"b"},
+				},
+			},
+		})
+		assert.Len(t, svc.groups, 2)
+		assert.Equal(t, []string{"a", "a;exc=b", "b"}, svc.ruleSetTags)
+	})
+
+	t.Run("matching peers with reordered tags share one announcementGroup", func(t *testing.T) {
+		svc := newSvc(t, []option.BGPPeerOptions{
+			{
+				RemoteAddress:          peerAddr("192.0.2.10"),
+				RemoteAS:               65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{RuleSet: badoption.Listable[string]{"b", "a"}},
+			},
+			{
+				RemoteAddress:          peerAddr("192.0.2.11"),
+				RemoteAS:               65003,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{RuleSet: badoption.Listable[string]{"a", "b"}},
+			},
+		})
+		require.Len(t, svc.groups, 1)
+		assert.Len(t, svc.groups[0].peers, 2)
+	})
+
+	t.Run("distinct policy dimensions produce distinct groups", func(t *testing.T) {
+		allowDef := true
+		max10 := uint32(10)
+		base := option.BGPAnnouncementOptions{
+			Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+		}
+		peers := []option.BGPPeerOptions{
+			{RemoteAddress: peerAddr("192.0.2.10"), RemoteAS: 65002, BGPAnnouncementOptions: base},
+			{
+				RemoteAddress: peerAddr("192.0.2.11"), RemoteAS: 65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes:        base.Prefixes,
+					ExcludePrefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/25")},
+				},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.12"), RemoteAS: 65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes:          base.Prefixes,
+					AllowDefaultRoute: &allowDef,
+				},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.13"), RemoteAS: 65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes:    base.Prefixes,
+					MaxPrefixes: &max10,
+				},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.14"), RemoteAS: 65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes:            base.Prefixes,
+					MinIPv4PrefixLength: 8,
+				},
+			},
+			{
+				RemoteAddress: peerAddr("192.0.2.15"), RemoteAS: 65002,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes: base.Prefixes,
+					Families: badoption.Listable[string]{"ipv4", "ipv6"},
+					NextHop:  badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1")},
+				},
+			},
+		}
+		svc := newSvc(t, peers)
+		assert.Len(t, svc.groups, len(peers))
 	})
 }
