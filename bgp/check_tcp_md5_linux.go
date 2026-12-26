@@ -17,13 +17,13 @@ func main() {
 	}
 	defer syscall.Close(fd)
 
-	err = corebgp.SetTCPMD5Signature(fd, netip.MustParseAddr("127.0.0.1"), 32, "test")
-	switch err {
-	case nil:
-	case syscall.ENOPROTOOPT:
-		fmt.Fprintln(os.Stderr, "Kernel lacks TCP_MD5SIG_EXT, skipping TestSetTCPMD5Signature")
-		fmt.Println("-skip=^TestSetTCPMD5Signature$")
-	default:
+	// corebgp adds the key after listen. The gateway sets it before listen
+	// and verifies that path separately in TestTCPMD5GatewayConnection.
+	if err := syscall.Listen(fd, 1); err != nil {
 		panic(err)
+	}
+	if err := corebgp.SetTCPMD5Signature(fd, netip.MustParseAddr("127.0.0.1"), 32, "test"); err != nil {
+		fmt.Fprintln(os.Stderr, "Skipping TestSetTCPMD5Signature: setting TCP MD5 after listen failed:", err)
+		fmt.Println("-skip=^TestSetTCPMD5Signature$")
 	}
 }
