@@ -1,6 +1,6 @@
 FROM alpine:3.23 AS release
-ARG SING_BOX_VERSION=1.14.7
-ARG SING_BOX_DIGEST=sha256:bac1ea2997b5483704d851bc734a88bad97843c026f3458b6440b064ecc2594f
+ARG SING_BOX_VERSION=1.14.11
+ARG SING_BOX_DIGEST=sha256:e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a
 ADD --checksum=${SING_BOX_DIGEST} https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-arm64-musl.tar.gz /tmp/sing-box.tar.gz
 RUN mkdir /release && tar -xzf /tmp/sing-box.tar.gz -C /release --strip-components=1
 

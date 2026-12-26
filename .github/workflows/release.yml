@@ -27,20 +27,29 @@ jobs:
           [[ "$REVISION" =~ ^[1-9][0-9]*$ ]]
           version=$(sed -n 's/^ARG SING_BOX_VERSION=//p' Dockerfile)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          source bgp/sing-box.env
+          if [[ "$version" != "$SING_BOX_VERSION" ]]; then
+            echo "Dockerfile uses $version but the BGP patch targets $SING_BOX_VERSION" >&2
+            exit 1
+          fi
           tag="v$version"
           if [[ "$REVISION" != 1 ]]; then tag="$tag-r$REVISION"; fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$tag" >> "$GITHUB_ENV"
-      - name: Build and verify image
-        run: ./build-image.sh "$IMAGE"
-      - run: ./tests/gateway.sh "$IMAGE"
-      - name: Prepare release archive
+      - name: Build and verify both images
         run: |
-          archive="sing-box-routeros-${TAG}-arm64.tar"
-          docker save -o "$archive" "$IMAGE"
-          sha256sum "$archive" > "$archive.sha256"
-          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
-      - name: Publish image and release archive
+          ./build-image.sh "$IMAGE"
+          ./tests/gateway.sh "$IMAGE"
+          ./build-bgp-image.sh "$IMAGE-bgp"
+          ./tests/gateway.sh "$IMAGE-bgp"
+      - name: Prepare release archives
+        run: |
+          for suffix in "" "-bgp"; do
+            archive="sing-box-routeros-${TAG}${suffix}-arm64.tar"
+            docker save -o "$archive" "$IMAGE$suffix"
+            sha256sum "$archive" > "$archive.sha256"
+          done
+      - name: Publish images and release archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -54,13 +63,14 @@ jobs:
           fi
           draft=$(gh release list --json tagName,isDraft --limit 100 | jq -r --arg tag "$TAG" '.[] | select(.tagName == $tag) | .isDraft')
           if [[ -z "$draft" ]]; then
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "ARM64 image for MikroTik RouterOS: \`$IMAGE\`."
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "ARM64 images for MikroTik RouterOS: \`$IMAGE\` (standard) and \`$IMAGE-bgp\` (BGP)."
           else
             [[ "$draft" == true ]]
             target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
             [[ "$target" == "$GITHUB_SHA" ]]
           fi
-          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          gh release upload "$TAG" sing-box-routeros-"${TAG}"{,-bgp}-arm64.tar{,.sha256} --clobber
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
+          docker push "$IMAGE-bgp"
           gh release edit "$TAG" --draft=false
