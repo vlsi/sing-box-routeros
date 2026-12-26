@@ -129,11 +129,15 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 	seenPeers := make(map[netip.Addr]struct{}, len(options.Peers))
 	groupByKey := make(map[string]*announcementGroup)
 	tagSet := make(map[string]struct{})
+	hasIBGPPeer := false
 
 	for i, peerOpt := range options.Peers {
 		resolved, groupSpec, err := resolvePeerOptions(routerID, options, peerOpt)
 		if err != nil {
 			return nil, E.Cause(err, "peer[", i, "]")
+		}
+		if resolved.localAS == resolved.remoteAS {
+			hasIBGPPeer = true
 		}
 		if resolved.passive && listenAddr == "" {
 			return nil, E.New("peer[", i, "]: passive peer requires `listen` or `listen_port`")
@@ -166,6 +170,9 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 			}
 		}
 		group.peers = append(group.peers, ctrl)
+	}
+	if options.LocalPref != nil && !hasIBGPPeer {
+		return nil, E.New("`local_pref` is only valid for iBGP peers (local_as == remote_as)")
 	}
 
 	s.ruleSetTags = make([]string, 0, len(tagSet))
@@ -534,8 +541,11 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 		if peer.RoutingMark > 0 {
 			outboundOnly = append(outboundOnly, "routing_mark")
 		}
-		if peer.ConnectRetryTime != 0 {
+		if peer.ConnectRetryTime != nil {
 			outboundOnly = append(outboundOnly, "connect_retry_time")
+		}
+		if peer.IdleHoldTime != nil {
+			outboundOnly = append(outboundOnly, "idle_hold_time")
 		}
 		if len(outboundOnly) > 0 {
 			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New(
@@ -570,7 +580,12 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`ttl` is not supported on this platform")
 	}
 
-	ann := mergeAnnouncementOptions(svc.BGPAnnouncementOptions, peer.BGPAnnouncementOptions)
+	isIBGP := localAS == peer.RemoteAS
+	if !isIBGP && peer.LocalPref != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`local_pref` is only valid for iBGP peers (local_as == remote_as)")
+	}
+
+	ann := mergeAnnouncementOptions(svc.BGPAnnouncementOptions, peer.BGPAnnouncementOptions, isIBGP)
 	if len(ann.RuleSet) == 0 && len(ann.Prefixes) == 0 {
 		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("at least one `rule_set` or `prefixes` entry is required")
 	}
@@ -603,11 +618,6 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 	origin, err := parseOrigin(ann.Origin)
 	if err != nil {
 		return resolvedPeerConfig{}, announcementGroupSpec{}, err
-	}
-
-	isIBGP := localAS == peer.RemoteAS
-	if !isIBGP && ann.LocalPref != nil {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`local_pref` is only valid for iBGP peers (local_as == remote_as)")
 	}
 
 	communities := make([]uint32, 0, len(ann.Communities))
@@ -647,17 +657,19 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 	if err != nil {
 		return resolvedPeerConfig{}, announcementGroupSpec{}, err
 	}
-	connectRetry := time.Duration(ann.ConnectRetryTime)
-	if connectRetry == 0 {
-		connectRetry = defaultConnectRetry
-	} else if connectRetry < 0 {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("connect_retry_time must be positive: ", connectRetry)
+	connectRetry := defaultConnectRetry
+	if ann.ConnectRetryTime != nil {
+		connectRetry = time.Duration(*ann.ConnectRetryTime)
+		if connectRetry <= 0 {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("connect_retry_time must be positive: ", connectRetry)
+		}
 	}
-	idleHold := time.Duration(ann.IdleHoldTime)
-	if idleHold == 0 {
-		idleHold = defaultIdleHoldTime
-	} else if idleHold < 0 {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("idle_hold_time must be positive: ", idleHold)
+	idleHold := defaultIdleHoldTime
+	if ann.IdleHoldTime != nil {
+		idleHold = time.Duration(*ann.IdleHoldTime)
+		if idleHold < 0 {
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("idle_hold_time must be >= 0: ", idleHold)
+		}
 	}
 
 	policy, err := buildPrefixPolicy(ann, ipv4Enabled, ipv6Enabled)
@@ -705,22 +717,24 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 	return cfg, groupSpec, nil
 }
 
-func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions) option.BGPAnnouncementOptions {
+func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions, isIBGP bool) option.BGPAnnouncementOptions {
 	merged := base
-	if len(override.RuleSet) > 0 || len(override.Prefixes) > 0 {
+	if override.RuleSet != nil {
 		merged.RuleSet = override.RuleSet
+	}
+	if override.Prefixes != nil {
 		merged.Prefixes = override.Prefixes
 	}
-	if len(override.ExcludeRuleSet) > 0 {
+	if override.ExcludeRuleSet != nil {
 		merged.ExcludeRuleSet = override.ExcludeRuleSet
 	}
-	if len(override.ExcludePrefixes) > 0 {
+	if override.ExcludePrefixes != nil {
 		merged.ExcludePrefixes = override.ExcludePrefixes
 	}
-	if len(override.NextHop) > 0 {
+	if override.NextHop != nil {
 		merged.NextHop = override.NextHop
 	}
-	if len(override.Families) > 0 {
+	if override.Families != nil {
 		merged.Families = override.Families
 	}
 	if override.Origin != "" {
@@ -729,13 +743,15 @@ func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions) opti
 	if override.MED != nil {
 		merged.MED = override.MED
 	}
-	if override.LocalPref != nil {
+	if !isIBGP {
+		merged.LocalPref = nil
+	} else if override.LocalPref != nil {
 		merged.LocalPref = override.LocalPref
 	}
-	if len(override.Communities) > 0 {
+	if override.Communities != nil {
 		merged.Communities = override.Communities
 	}
-	if len(override.LargeCommunities) > 0 {
+	if override.LargeCommunities != nil {
 		merged.LargeCommunities = override.LargeCommunities
 	}
 	if override.AllowDefaultRoute != nil {
@@ -744,25 +760,25 @@ func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions) opti
 	if override.MaxPrefixes != nil {
 		merged.MaxPrefixes = override.MaxPrefixes
 	}
-	if override.MinIPv4PrefixLength > 0 {
+	if override.MinIPv4PrefixLength != nil {
 		merged.MinIPv4PrefixLength = override.MinIPv4PrefixLength
 	}
-	if override.MaxIPv4PrefixLength > 0 {
+	if override.MaxIPv4PrefixLength != nil {
 		merged.MaxIPv4PrefixLength = override.MaxIPv4PrefixLength
 	}
-	if override.MinIPv6PrefixLength > 0 {
+	if override.MinIPv6PrefixLength != nil {
 		merged.MinIPv6PrefixLength = override.MinIPv6PrefixLength
 	}
-	if override.MaxIPv6PrefixLength > 0 {
+	if override.MaxIPv6PrefixLength != nil {
 		merged.MaxIPv6PrefixLength = override.MaxIPv6PrefixLength
 	}
 	if override.HoldTime != nil {
 		merged.HoldTime = override.HoldTime
 	}
-	if override.ConnectRetryTime != 0 {
+	if override.ConnectRetryTime != nil {
 		merged.ConnectRetryTime = override.ConnectRetryTime
 	}
-	if override.IdleHoldTime != 0 {
+	if override.IdleHoldTime != nil {
 		merged.IdleHoldTime = override.IdleHoldTime
 	}
 	return merged
@@ -845,19 +861,25 @@ func buildPrefixPolicy(ann option.BGPAnnouncementOptions, ipv4Enabled, ipv6Enabl
 		maxPrefixes = *ann.MaxPrefixes
 	}
 
-	min4 := ann.MinIPv4PrefixLength
-	max4 := ann.MaxIPv4PrefixLength
-	if max4 == 0 {
-		max4 = 32
+	min4 := uint8(0)
+	if ann.MinIPv4PrefixLength != nil {
+		min4 = *ann.MinIPv4PrefixLength
+	}
+	max4 := uint8(32)
+	if ann.MaxIPv4PrefixLength != nil {
+		max4 = *ann.MaxIPv4PrefixLength
 	}
 	if min4 > 32 || max4 > 32 || min4 > max4 {
 		return prefixPolicy{}, E.New("invalid IPv4 prefix length range (min_ipv4_prefix_length=", min4, ", max_ipv4_prefix_length=", max4, ")")
 	}
 
-	min6 := ann.MinIPv6PrefixLength
-	max6 := ann.MaxIPv6PrefixLength
-	if max6 == 0 {
-		max6 = 128
+	min6 := uint8(0)
+	if ann.MinIPv6PrefixLength != nil {
+		min6 = *ann.MinIPv6PrefixLength
+	}
+	max6 := uint8(128)
+	if ann.MaxIPv6PrefixLength != nil {
+		max6 = *ann.MaxIPv6PrefixLength
 	}
 	if min6 > 128 || max6 > 128 || min6 > max6 {
 		return prefixPolicy{}, E.New("invalid IPv6 prefix length range (min_ipv6_prefix_length=", min6, ", max_ipv6_prefix_length=", max6, ")")

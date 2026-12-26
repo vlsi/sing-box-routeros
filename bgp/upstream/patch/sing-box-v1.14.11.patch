@@ -44,3 +44,44 @@
 +github.com/vlsi/corebgp v0.8.6-0.20261226065213-39b144e9ecd1/go.mod h1:8/RyTZZCCc1tEe1JMcUAb05XMwFBYBK9ryXVxAoU53g=
  github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
+--- a/option/service.go
++++ b/option/service.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	stdjson "encoding/json"
+ 
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/schema"
+@@ -47,7 +48,11 @@
+ 	if !loaded {
+ 		return E.New("unknown inbound type: ", h.Type)
+ 	}
+-	err = badjson.UnmarshallExcludedContext(ctx, content, (*_Service)(h), options)
++	if h.Type == C.TypeBGP {
++		err = unmarshalServiceOptionsPreservingEmpty(ctx, content, options)
++	} else {
++		err = badjson.UnmarshallExcludedContext(ctx, content, (*_Service)(h), options)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -64,3 +69,17 @@
+ 		return registryUnion(builder, registry, []string{C.TypeCCM, C.TypeOCM}, true)
+ 	})
+ }
++
++func unmarshalServiceOptionsPreservingEmpty(ctx context.Context, content []byte, options any) error {
++	var raw map[string]stdjson.RawMessage
++	if err := json.UnmarshalContext(ctx, content, &raw); err != nil {
++		return err
++	}
++	delete(raw, "type")
++	delete(raw, "tag")
++	stripped, err := json.MarshalContext(ctx, raw)
++	if err != nil {
++		return err
++	}
++	return json.UnmarshalContextDisallowUnknownFields(ctx, stripped, options)
++}

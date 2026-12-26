@@ -321,7 +321,7 @@ func TestAnnouncementGroupDeduplicationAndTagCollisionSafety(t *testing.T) {
 				RemoteAddress: peerAddr("192.0.2.14"), RemoteAS: 65002,
 				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 					Prefixes:            base.Prefixes,
-					MinIPv4PrefixLength: 8,
+					MinIPv4PrefixLength: func() *uint8 { v := uint8(8); return &v }(),
 				},
 			},
 			{
@@ -335,6 +335,100 @@ func TestAnnouncementGroupDeduplicationAndTagCollisionSafety(t *testing.T) {
 		}
 		svc := newSvc(t, peers)
 		assert.Len(t, svc.groups, len(peers))
+	})
+}
+
+func TestMergeAnnouncementOptions_AllFieldsIndependentAndZeroOverride(t *testing.T) {
+	u32 := func(v uint32) *uint32 { return &v }
+	u8 := func(v uint8) *uint8 { return &v }
+	bptr := func(v bool) *bool { return &v }
+	dptr := func(d time.Duration) *badoption.Duration { v := badoption.Duration(d); return &v }
+
+	base := option.BGPAnnouncementOptions{
+		RuleSet:             badoption.Listable[string]{"rs-a"},
+		Prefixes:            badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+		ExcludeRuleSet:      badoption.Listable[string]{"rs-exc"},
+		ExcludePrefixes:     badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.128/25")},
+		NextHop:             badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1")},
+		Families:            badoption.Listable[string]{"ipv4", "ipv6"},
+		Origin:              "egp",
+		MED:                 u32(100),
+		LocalPref:           u32(200),
+		Communities:         badoption.Listable[string]{"65001:1"},
+		LargeCommunities:    badoption.Listable[string]{"65001:1:2"},
+		AllowDefaultRoute:   bptr(true),
+		MaxPrefixes:         u32(500),
+		MinIPv4PrefixLength: u8(24),
+		MaxIPv4PrefixLength: u8(28),
+		MinIPv6PrefixLength: u8(48),
+		MaxIPv6PrefixLength: u8(64),
+		HoldTime:            dptr(60 * time.Second),
+		ConnectRetryTime:    dptr(10 * time.Second),
+		IdleHoldTime:        dptr(15 * time.Second),
+	}
+
+	t.Run("omitted override inherits every base field on iBGP and drops local_pref on eBGP", func(t *testing.T) {
+		ibgp := mergeAnnouncementOptions(base, option.BGPAnnouncementOptions{}, true)
+		assert.Equal(t, base, ibgp)
+
+		ebgp := mergeAnnouncementOptions(base, option.BGPAnnouncementOptions{}, false)
+		assert.Nil(t, ebgp.LocalPref)
+		ebgp.LocalPref = base.LocalPref
+		assert.Equal(t, base, ebgp)
+	})
+
+	t.Run("setting prefixes alone keeps inherited rule_set", func(t *testing.T) {
+		got := mergeAnnouncementOptions(base, option.BGPAnnouncementOptions{
+			Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("203.0.113.0/24")},
+		}, false)
+		assert.Equal(t, base.RuleSet, got.RuleSet)
+		assert.Equal(t, badoption.Listable[netip.Prefix]{netip.MustParsePrefix("203.0.113.0/24")}, got.Prefixes)
+	})
+
+	t.Run("explicit empty slices clear every list field and explicit scalar zeros override base", func(t *testing.T) {
+		got := mergeAnnouncementOptions(base, option.BGPAnnouncementOptions{
+			RuleSet:             badoption.Listable[string]{},
+			Prefixes:            badoption.Listable[netip.Prefix]{},
+			ExcludeRuleSet:      badoption.Listable[string]{},
+			ExcludePrefixes:     badoption.Listable[netip.Prefix]{},
+			NextHop:             badoption.Listable[netip.Addr]{},
+			Families:            badoption.Listable[string]{},
+			Origin:              "incomplete",
+			MED:                 u32(0),
+			LocalPref:           u32(0),
+			Communities:         badoption.Listable[string]{},
+			LargeCommunities:    badoption.Listable[string]{},
+			AllowDefaultRoute:   bptr(false),
+			MaxPrefixes:         u32(10),
+			MinIPv4PrefixLength: u8(0),
+			MaxIPv4PrefixLength: u8(0),
+			MinIPv6PrefixLength: u8(0),
+			MaxIPv6PrefixLength: u8(0),
+			HoldTime:            dptr(0),
+			ConnectRetryTime:    dptr(0),
+			IdleHoldTime:        dptr(0),
+		}, true)
+
+		assert.Empty(t, got.RuleSet)
+		assert.Empty(t, got.Prefixes)
+		assert.Empty(t, got.ExcludeRuleSet)
+		assert.Empty(t, got.ExcludePrefixes)
+		assert.Empty(t, got.NextHop)
+		assert.Empty(t, got.Families)
+		assert.Equal(t, "incomplete", got.Origin)
+		assert.Equal(t, uint32(0), *got.MED)
+		assert.Equal(t, uint32(0), *got.LocalPref)
+		assert.Empty(t, got.Communities)
+		assert.Empty(t, got.LargeCommunities)
+		assert.False(t, *got.AllowDefaultRoute)
+		assert.Equal(t, uint32(10), *got.MaxPrefixes)
+		assert.Equal(t, uint8(0), *got.MinIPv4PrefixLength)
+		assert.Equal(t, uint8(0), *got.MaxIPv4PrefixLength)
+		assert.Equal(t, uint8(0), *got.MinIPv6PrefixLength)
+		assert.Equal(t, uint8(0), *got.MaxIPv6PrefixLength)
+		assert.Equal(t, badoption.Duration(0), *got.HoldTime)
+		assert.Equal(t, badoption.Duration(0), *got.ConnectRetryTime)
+		assert.Equal(t, badoption.Duration(0), *got.IdleHoldTime)
 	})
 }
 

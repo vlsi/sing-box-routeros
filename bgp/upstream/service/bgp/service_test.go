@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,7 +26,9 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/schema"
 	"github.com/sagernet/sing-box/service/bgp"
+	sjson "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
 
 	"github.com/jwhited/corebgp"
@@ -511,8 +514,8 @@ func TestBGPService_InitialAnnounceDeltaUpdateAndWithdraw(t *testing.T) {
 						MED:              &med,
 						Communities:      badoption.Listable[string]{"65001:100", "no-export"},
 						HoldTime:         durationPtr(30 * time.Second),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(100 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -603,8 +606,8 @@ func TestBGPService_ReconnectsAndResyncsAfterPeerRestart(t *testing.T) {
 					BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 						RuleSet:          badoption.Listable[string]{"geo"},
 						HoldTime:         durationPtr(30 * time.Second),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(100 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -752,8 +755,8 @@ func TestBGPService_RemoteZeroHoldTimeNegotiationUpdateAndShutdown(t *testing.T)
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							RuleSet:          badoption.Listable[string]{"geo"},
 							HoldTime:         durationPtr(30 * time.Second),
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(100 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -804,8 +807,8 @@ func TestBGPService_RemoteZeroHoldTimeNegotiationUpdateAndShutdown(t *testing.T)
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
 							HoldTime:         durationPtr(3 * time.Second),
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(100 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -898,8 +901,8 @@ func TestBGPService_LocalZeroHoldTimeNegotiationAndShutdown(t *testing.T) {
 					BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 						RuleSet:          badoption.Listable[string]{"geo"},
 						HoldTime:         durationPtr(0),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(100 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -951,8 +954,8 @@ func TestBGPService_NormalHoldTimeKeepalivesAndExpiration(t *testing.T) {
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
 							HoldTime:         durationPtr(3 * time.Second),
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(100 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -1020,8 +1023,8 @@ func TestBGPService_NormalHoldTimeKeepalivesAndExpiration(t *testing.T) {
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
 							HoldTime:         durationPtr(3 * time.Second),
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(100 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -1097,8 +1100,8 @@ func TestBGPService_OptionalRealGeoIPRuleSetRoundTrip(t *testing.T) {
 					BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 						RuleSet:          badoption.Listable[string]{"geoip"},
 						HoldTime:         durationPtr(30 * time.Second),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(100 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -1167,8 +1170,8 @@ func TestBGPService_ProtectsAgainstUnexpectedOutboundAndInboundAnnouncements(t *
 						RuleSet:          badoption.Listable[string]{"geo"},
 						MaxPrefixes:      &maxPrefixes,
 						HoldTime:         durationPtr(30 * time.Second),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(100 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -1526,8 +1529,8 @@ func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.B
 							Prefixes:         makeBulkTestPrefixes(prefixCount),
 							MaxPrefixes:      &maxPfx,
 							HoldTime:         durationPtr(time.Duration(holdTime) * time.Second),
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(500 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(500 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -1691,8 +1694,8 @@ func TestBGPService_SimultaneousOpenCollisionRaceFree(t *testing.T) {
 							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 								Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
 								HoldTime:         durationPtr(30 * time.Second),
-								ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-								IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+								ConnectRetryTime: durationPtr(100 * time.Millisecond),
+								IdleHoldTime:     durationPtr(20 * time.Millisecond),
 							},
 							Peers: []option.BGPPeerOptions{
 								{
@@ -1877,8 +1880,8 @@ func TestBGPService_LogsSessionAndDialDiagnostics(t *testing.T) {
 						LocalAS:  65001,
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(20 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -1908,8 +1911,8 @@ func TestBGPService_LogsSessionAndDialDiagnostics(t *testing.T) {
 						LocalAS:  65001,
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
-							ConnectRetryTime: badoption.Duration(50 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+							ConnectRetryTime: durationPtr(50 * time.Millisecond),
+							IdleHoldTime:     durationPtr(20 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -2125,8 +2128,8 @@ func TestBGPService_MultiPeerSharedAndIsolatedGroups(t *testing.T) {
 							RuleSet:          badoption.Listable[string]{"shared"},
 							Families:         badoption.Listable[string]{"ipv4"},
 							NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1")},
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(20 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{RemoteAddress: addrPtr("127.0.0.1"), RemotePort: peer1.port, RemoteAS: 65002},
@@ -2195,8 +2198,8 @@ func TestBGPService_MultiPeerSharedAndIsolatedGroups(t *testing.T) {
 						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 							Families:         badoption.Listable[string]{"ipv4"},
 							NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1")},
-							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+							ConnectRetryTime: durationPtr(100 * time.Millisecond),
+							IdleHoldTime:     durationPtr(20 * time.Millisecond),
 						},
 						Peers: []option.BGPPeerOptions{
 							{
@@ -2257,7 +2260,8 @@ func TestBGPService_PassivePeerRejectsOutboundOnlyOptions(t *testing.T) {
 		{name: "ttl", wantOpt: "ttl", mutate: func(p *option.BGPPeerOptions) { p.TTL = 1 }},
 		{name: "bind_interface", wantOpt: "bind_interface", mutate: func(p *option.BGPPeerOptions) { p.BindInterface = "eth0" }},
 		{name: "routing_mark", wantOpt: "routing_mark", mutate: func(p *option.BGPPeerOptions) { p.RoutingMark = 100 }},
-		{name: "connect_retry_time", wantOpt: "connect_retry_time", mutate: func(p *option.BGPPeerOptions) { p.ConnectRetryTime = badoption.Duration(2 * time.Second) }},
+		{name: "connect_retry_time", wantOpt: "connect_retry_time", mutate: func(p *option.BGPPeerOptions) { p.ConnectRetryTime = durationPtr(2 * time.Second) }},
+		{name: "idle_hold_time", wantOpt: "idle_hold_time", mutate: func(p *option.BGPPeerOptions) { p.IdleHoldTime = durationPtr(2 * time.Second) }},
 	}
 
 	for _, tc := range rejected {
@@ -2312,7 +2316,8 @@ func TestBGPService_PassivePeerRejectsOutboundOnlyOptions(t *testing.T) {
 							BindInterface: "lo0",
 							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 								Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
-								ConnectRetryTime: badoption.Duration(2 * time.Second),
+								ConnectRetryTime: durationPtr(2 * time.Second),
+								IdleHoldTime:     durationPtr(2 * time.Second),
 							},
 							Peers: []option.BGPPeerOptions{
 								{
@@ -2475,8 +2480,8 @@ func TestBGPService_IPv6LiveDeltaExcludePrefixesLargeCommunitiesAndLocalAddress(
 						NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1")},
 						LargeCommunities: badoption.Listable[string]{"4200000001:10:20"},
 						HoldTime:         durationPtr(30 * time.Second),
-						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-						IdleHoldTime:     badoption.Duration(50 * time.Millisecond),
+						ConnectRetryTime: durationPtr(100 * time.Millisecond),
+						IdleHoldTime:     durationPtr(50 * time.Millisecond),
 					},
 					Peers: []option.BGPPeerOptions{
 						{
@@ -2613,27 +2618,27 @@ func TestBGPService_ConfigValidationExtendedPartitionsAndStartErrors(t *testing.
 		},
 		{
 			name: "negative connect_retry_time",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, ConnectRetryTime: badoption.Duration(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, ConnectRetryTime: durationPtr(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "negative idle_hold_time",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, IdleHoldTime: badoption.Duration(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, IdleHoldTime: durationPtr(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "ipv4 min > max prefix length",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv4PrefixLength: 25, MaxIPv4PrefixLength: 24}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv4PrefixLength: uint8Ptr(25), MaxIPv4PrefixLength: uint8Ptr(24)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "ipv4 max > 32 prefix length",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv4PrefixLength: 33}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv4PrefixLength: uint8Ptr(33)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "ipv6 min > max prefix length",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv6PrefixLength: 65, MaxIPv6PrefixLength: 64}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv6PrefixLength: uint8Ptr(65), MaxIPv6PrefixLength: uint8Ptr(64)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "ipv6 max > 128 prefix length",
-			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv6PrefixLength: 129}, Peers: []option.BGPPeerOptions{validPeer}},
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv6PrefixLength: uint8Ptr(129)}, Peers: []option.BGPPeerOptions{validPeer}},
 		},
 		{
 			name: "duplicate ipv4 next_hop",
@@ -2698,4 +2703,169 @@ func TestBGPService_ConfigValidationExtendedPartitionsAndStartErrors(t *testing.
 		assert.Contains(t, err.Error(), "rule-set not found: does-not-exist")
 		_ = instance.Close()
 	})
+}
+
+func uint8Ptr(v uint8) *uint8 {
+	return &v
+}
+
+func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
+	t.Run("JSON per-peer overrides keep unrelated service fields, clear with [], and override scalar zeros", func(t *testing.T) {
+		dir := t.TempDir()
+		rsPath := filepath.Join(dir, "rs.json")
+		writeJSONRuleSet(t, rsPath, "10.0.0.0/24")
+
+		peerInherit := startPassiveLocalPeer(t, "192.0.2.250", 65002, 65001, 0, true, false)
+		peerClearV6 := startPassiveLocalPeerOnAddr(t, "::1", "192.0.2.251", 65001, 65001, true, false) // iBGP
+
+		rawConfig := `{
+			"log": {"disabled": true},
+			"route": {
+				"rule_set": [
+					{"type": "local", "tag": "svc-rs", "format": "source", "path": ` + strconv.Quote(rsPath) + `}
+				]
+			},
+			"services": [
+				{
+					"type": "bgp",
+					"tag": "bgp-overrides",
+					"router_id": "192.0.2.1",
+					"local_as": 65001,
+					"rule_set": ["svc-rs"],
+					"prefixes": ["198.51.100.0/24"],
+					"exclude_prefixes": ["10.0.0.0/24"],
+					"communities": ["65001:100"],
+					"med": 50,
+					"local_pref": 150,
+					"min_ipv4_prefix_length": 24,
+					"allow_default_route": true,
+					"hold_time": "30s",
+					"connect_retry_time": "100ms",
+					"idle_hold_time": "50ms",
+					"peers": [
+						{
+							"remote_address": "127.0.0.1",
+							"remote_port": ` + strconv.Itoa(int(peerInherit.port)) + `,
+							"remote_as": 65002,
+							"prefixes": ["203.0.0.0/16"],
+							"exclude_prefixes": [],
+							"communities": [],
+							"med": 0,
+							"min_ipv4_prefix_length": 0,
+							"idle_hold_time": "0s"
+						},
+						{
+							"remote_address": "::1",
+							"remote_port": ` + strconv.Itoa(int(peerClearV6.port)) + `,
+							"remote_as": 65001,
+							"families": ["ipv4"],
+							"next_hop": ["192.0.2.9"],
+							"rule_set": [],
+							"prefixes": ["198.18.1.0/24"],
+							"local_pref": 0,
+							"allow_default_route": false
+						}
+					]
+				}
+			]
+		}`
+
+		ctx := include.Context(context.Background())
+		var opts option.Options
+		require.NoError(t, sjson.UnmarshalContext(ctx, []byte(rawConfig), &opts))
+
+		instance, err := box.New(box.Options{Context: ctx, Options: opts})
+		require.NoError(t, err)
+		require.NoError(t, instance.Start())
+		t.Cleanup(func() { _ = instance.Close() })
+
+		require.Eventually(t, func() bool {
+			peerInherit.plugin.mu.Lock()
+			ok1 := peerInherit.plugin.ipv4EoRCount >= 1
+			peerInherit.plugin.mu.Unlock()
+			peerClearV6.plugin.mu.Lock()
+			ok2 := peerClearV6.plugin.ipv4EoRCount >= 1
+			peerClearV6.plugin.mu.Unlock()
+			return ok1 && ok2
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Peer 1 (eBGP): kept inherited rule_set (10.0.0.0/24), replaced prefixes
+		// with 203.0.0.0/16 (allowed because min_ipv4_prefix_length: 0 overrode 24),
+		// cleared exclude_prefixes ([] so 10.0.0.0/24 stays), cleared communities ([]),
+		// overrode med=0, and omitted service local_pref.
+		assert.Equal(t, []string{"10.0.0.0/24", "203.0.0.0/16"}, peerInherit.plugin.ipv4Prefixes())
+		peerInherit.plugin.mu.Lock()
+		rec1 := peerInherit.plugin.ipv4RIB[netip.MustParsePrefix("203.0.0.0/16")]
+		peerInherit.plugin.mu.Unlock()
+		assert.Empty(t, rec1.communities, "explicit communities: [] must clear inherited service communities")
+		assert.True(t, rec1.hasMED, "explicit med: 0 must send MED=0")
+		assert.Equal(t, uint32(0), rec1.med)
+		assert.False(t, rec1.hasLP, "eBGP peer in mixed service must not inherit service local_pref")
+
+		// Peer 2 (iBGP): cleared rule_set ([]), replaced prefixes with 198.18.1.0/24,
+		// inherited communities (65001:100) and med (50), overrode local_pref=0.
+		assert.Equal(t, []string{"198.18.1.0/24"}, peerClearV6.plugin.ipv4Prefixes())
+		peerClearV6.plugin.mu.Lock()
+		rec2 := peerClearV6.plugin.ipv4RIB[netip.MustParsePrefix("198.18.1.0/24")]
+		peerClearV6.plugin.mu.Unlock()
+		assert.Equal(t, []uint32{65001<<16 | 100}, rec2.communities)
+		assert.True(t, rec2.hasMED)
+		assert.Equal(t, uint32(50), rec2.med)
+		assert.True(t, rec2.hasLP)
+		assert.Equal(t, uint32(0), rec2.localPref, "explicit local_pref: 0 must override service local_pref: 150")
+		assert.Equal(t, netip.MustParseAddr("192.0.2.9"), rec2.nextHop)
+	})
+
+	t.Run("explicit local_pref on eBGP peer or eBGP-only service is rejected", func(t *testing.T) {
+		lp := uint32(150)
+		validPfx := badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")}
+
+		// Mixed service where eBGP peer explicitly sets local_pref -> rejected.
+		_, err := newConfigOnlyBox("bgp-ebgp-explicit-lp", &option.BGPServiceOptions{
+			RouterID:               addrPtr("192.0.2.1"),
+			LocalAS:                65001,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx},
+			Peers: []option.BGPPeerOptions{
+				{RemoteAddress: addrPtr("192.0.2.10"), RemoteAS: 65001},
+				{RemoteAddress: addrPtr("192.0.2.11"), RemoteAS: 65002, BGPAnnouncementOptions: option.BGPAnnouncementOptions{LocalPref: &lp}},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "local_pref")
+
+		// Service-level local_pref with zero iBGP peers -> rejected.
+		_, err = newConfigOnlyBox("bgp-ebgp-only-svc-lp", &option.BGPServiceOptions{
+			RouterID:               addrPtr("192.0.2.1"),
+			LocalAS:                65001,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, LocalPref: &lp},
+			Peers: []option.BGPPeerOptions{
+				{RemoteAddress: addrPtr("192.0.2.11"), RemoteAS: 65002},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "local_pref")
+	})
+
+	t.Run("explicit connect_retry_time 0s is rejected", func(t *testing.T) {
+		_, err := newConfigOnlyBox("bgp-zero-crt", &option.BGPServiceOptions{
+			RouterID: addrPtr("192.0.2.1"),
+			LocalAS:  65001,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+				Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+				ConnectRetryTime: durationPtr(0),
+			},
+			Peers: []option.BGPPeerOptions{{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "connect_retry_time must be positive")
+	})
+}
+
+func TestBGPService_SchemaGeneratesWithReferenceTags(t *testing.T) {
+	raw, err := schema.Generate(include.Context(context.Background()), reflect.TypeFor[option.Options]())
+	require.NoError(t, err)
+	text := string(raw)
+	assert.Contains(t, text, `"rule_set"`)
+	assert.Contains(t, text, `"exclude_rule_set"`)
+	assert.Contains(t, text, `"x-tag-reference": "rule_set"`)
 }

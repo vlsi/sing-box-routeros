@@ -205,8 +205,8 @@ func TestBGPMemoryChild(t *testing.T) {
 			BGPAnnouncementOptions: option.BGPAnnouncementOptions{
 				RuleSet:          badoption.Listable[string]{"geoip"},
 				HoldTime:         durationPtr(30 * time.Second),
-				ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
-				IdleHoldTime:     badoption.Duration(100 * time.Millisecond),
+				ConnectRetryTime: durationPtr(100 * time.Millisecond),
+				IdleHoldTime:     durationPtr(100 * time.Millisecond),
 			},
 		}
 		if dualStack {
