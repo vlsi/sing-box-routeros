@@ -712,13 +712,63 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 
 		pNoMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")})
 		pWithMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"})
-		assert.Nil(t, buildListenerControl("", 0, []*peerController{pNoMD5}, finder))
-		assert.NotNil(t, buildListenerControl("lo0", 0, []*peerController{pNoMD5}, finder))
-		assert.NotNil(t, buildListenerControl("", 0, []*peerController{pWithMD5}, finder))
+		v4Any := netip.IPv4Unspecified()
+		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pNoMD5}, finder))
+		assert.NotNil(t, buildListenerControl(v4Any, "lo0", 0, []*peerController{pNoMD5}, finder))
+		assert.NotNil(t, buildListenerControl(v4Any, "", 0, []*peerController{pWithMD5}, finder))
 		if runtime.GOOS == "linux" {
 			assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), routingMark: 1}, finder))
-			assert.NotNil(t, buildListenerControl("", 1, []*peerController{pNoMD5}, finder))
+			assert.NotNil(t, buildListenerControl(v4Any, "", 1, []*peerController{pNoMD5}, finder))
 		}
+	})
+
+	t.Run("listenerNetwork, listenerAcceptsPeer, compatibleMD5Peers, and buildListenerControl wrapping", func(t *testing.T) {
+		v4Any := netip.IPv4Unspecified()
+		v4Loop := netip.MustParseAddr("127.0.0.1")
+		v6Any := netip.IPv6Unspecified()
+		v6Loop := netip.MustParseAddr("::1")
+		peerV4 := netip.MustParseAddr("192.0.2.10")
+		peerV6 := netip.MustParseAddr("2001:db8::10")
+
+		assert.Equal(t, "tcp4", listenerNetwork(v4Any))
+		assert.Equal(t, "tcp4", listenerNetwork(v4Loop))
+		assert.Equal(t, "tcp6", listenerNetwork(v6Loop))
+		assert.Equal(t, "tcp", listenerNetwork(v6Any))
+
+		assert.True(t, listenerAcceptsPeer(v4Any, peerV4))
+		assert.False(t, listenerAcceptsPeer(v4Any, peerV6))
+		assert.True(t, listenerAcceptsPeer(v4Loop, peerV4))
+		assert.False(t, listenerAcceptsPeer(v4Loop, peerV6))
+		assert.False(t, listenerAcceptsPeer(v6Loop, peerV4))
+		assert.True(t, listenerAcceptsPeer(v6Loop, peerV6))
+		assert.True(t, listenerAcceptsPeer(v6Any, peerV4))
+		assert.True(t, listenerAcceptsPeer(v6Any, peerV6))
+
+		pV4 := &peerController{cfg: resolvedPeerConfig{remoteAddr: peerV4, md5Password: "secret4"}}
+		pV6 := &peerController{cfg: resolvedPeerConfig{remoteAddr: peerV6, md5Password: "secret6"}}
+		pPlain := &peerController{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.11")}}
+		all := []*peerController{pV4, pV6, pPlain}
+
+		assert.Len(t, compatibleMD5Peers(v4Any, all), 1)
+		assert.Equal(t, peerV4, compatibleMD5Peers(v4Any, all)[0].remoteAddr)
+		assert.Len(t, compatibleMD5Peers(v6Loop, all), 1)
+		assert.Equal(t, peerV6, compatibleMD5Peers(v6Loop, all)[0].remoteAddr)
+		assert.Len(t, compatibleMD5Peers(v6Any, all), 2)
+
+		// IPv6-only MD5 peer on IPv4 listener yields nil listener control (no incompatible MD5 hook).
+		finder := control.NewDefaultInterfaceFinder()
+		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pV6}, finder))
+
+		// Listener control wraps bind_interface errors with the option name.
+		ctrl := buildListenerControl(v4Any, "no-such-bgp-iface-999", 0, nil, finder)
+		require.NotNil(t, ctrl)
+		lc := net.ListenConfig{Control: ctrl}
+		lis, err := lc.Listen(context.Background(), "tcp4", "192.0.2.1:0")
+		if lis != nil {
+			_ = lis.Close()
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bind_interface no-such-bgp-iface-999")
 	})
 
 	t.Run("non-Linux rejects md5_password and routing_mark", func(t *testing.T) {

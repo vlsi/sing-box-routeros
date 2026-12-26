@@ -2869,3 +2869,107 @@ func TestBGPService_SchemaGeneratesWithReferenceTags(t *testing.T) {
 	assert.Contains(t, text, `"exclude_rule_set"`)
 	assert.Contains(t, text, `"x-tag-reference": "rule_set"`)
 }
+
+func TestBGPService_ListenerFamilyAndPassivePeerCompatibility(t *testing.T) {
+	validPfx := badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")}
+
+	t.Run("passive peer IP family validation against listener address", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			listen  *badoption.Addr
+			peer    string
+			nextHop []netip.Addr
+			wantErr bool
+		}{
+			{
+				name:    "listen_port alone (IPv4 0.0.0.0) rejects passive IPv6 peer",
+				listen:  nil,
+				peer:    "::1",
+				nextHop: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+				wantErr: true,
+			},
+			{
+				name:    "IPv4 listen 127.0.0.1 rejects passive IPv6 peer",
+				listen:  addrPtr("127.0.0.1"),
+				peer:    "::1",
+				nextHop: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+				wantErr: true,
+			},
+			{
+				name:    "specific IPv6 listen ::1 rejects passive IPv4 peer",
+				listen:  addrPtr("::1"),
+				peer:    "127.0.0.1",
+				wantErr: true,
+			},
+			{
+				name:    "wildcard IPv6 listen :: accepts passive IPv4 peer",
+				listen:  addrPtr("::"),
+				peer:    "127.0.0.1",
+				wantErr: false,
+			},
+			{
+				name:    "wildcard IPv6 listen :: accepts passive IPv6 peer",
+				listen:  addrPtr("::"),
+				peer:    "::1",
+				nextHop: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+				wantErr: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := newConfigOnlyBox("bgp-lis-fam", &option.BGPServiceOptions{
+					RouterID:   addrPtr("192.0.2.1"),
+					LocalAS:    65001,
+					Listen:     tc.listen,
+					ListenPort: 1791,
+					BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+						Prefixes: validPfx,
+						NextHop:  badoption.Listable[netip.Addr](tc.nextHop),
+					},
+					Peers: []option.BGPPeerOptions{
+						{RemoteAddress: addrPtr(tc.peer), RemoteAS: 65002, Passive: true},
+					},
+				})
+				if tc.wantErr {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "incompatible with listener address")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	})
+
+	t.Run("listen_port without listen binds IPv4 only and does not accept IPv6 connections", func(t *testing.T) {
+		probeLis, err := net.Listen("tcp4", "0.0.0.0:0")
+		require.NoError(t, err)
+		port := uint16(probeLis.Addr().(*net.TCPAddr).Port)
+		require.NoError(t, probeLis.Close())
+
+		instance, err := newConfigOnlyBox("bgp-v4-only-lis", &option.BGPServiceOptions{
+			RouterID:               addrPtr("192.0.2.1"),
+			LocalAS:                65001,
+			ListenPort:             port,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx},
+			Peers: []option.BGPPeerOptions{
+				{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002, Passive: true},
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, instance.Start())
+		t.Cleanup(func() { _ = instance.Close() })
+
+		// IPv4 connection succeeds.
+		v4Conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))), 2*time.Second)
+		require.NoError(t, err)
+		_ = v4Conn.Close()
+
+		// IPv6 connection to [::1] on the same port must fail because the
+		// listener bound tcp4 0.0.0.0 rather than dual-stack [::].
+		v6Conn, v6Err := net.DialTimeout("tcp6", net.JoinHostPort("::1", strconv.Itoa(int(port))), 500*time.Millisecond)
+		if v6Conn != nil {
+			_ = v6Conn.Close()
+		}
+		assert.Error(t, v6Err, "listen_port without listen must not accept IPv6 connections")
+	})
+}

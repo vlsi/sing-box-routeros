@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,7 +65,7 @@ type Service struct {
 	router        adapter.Router
 	network       adapter.NetworkManager
 	routerID      netip.Addr
-	listenAddr    string
+	listenAddr    netip.AddrPort
 	bindInterface string
 	routingMark   uint32
 	peers         []*peerController
@@ -97,7 +96,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 		return nil, E.New("`routing_mark` is only supported on Linux")
 	}
 
-	var listenAddr string
+	var listenAddr netip.AddrPort
 	if options.Listen != nil || options.ListenPort > 0 {
 		addr := netip.IPv4Unspecified()
 		if options.Listen != nil {
@@ -110,7 +109,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 		if port == 0 {
 			port = defaultBGPPort
 		}
-		listenAddr = net.JoinHostPort(addr.String(), strconv.Itoa(int(port)))
+		listenAddr = netip.AddrPortFrom(addr, port)
 	}
 
 	s := &Service{
@@ -139,8 +138,13 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 		if resolved.localAS == resolved.remoteAS {
 			hasIBGPPeer = true
 		}
-		if resolved.passive && listenAddr == "" {
-			return nil, E.New("peer[", i, "]: passive peer requires `listen` or `listen_port`")
+		if resolved.passive {
+			if !listenAddr.IsValid() {
+				return nil, E.New("peer[", i, "]: passive peer requires `listen` or `listen_port`")
+			}
+			if !listenerAcceptsPeer(listenAddr.Addr(), resolved.remoteAddr) {
+				return nil, E.New("peer[", i, "]: passive peer ", resolved.remoteAddr, " is incompatible with listener address ", listenAddr.Addr())
+			}
 		}
 		if _, dup := seenPeers[resolved.remoteAddr]; dup {
 			return nil, E.New("peer[", i, "]: duplicate remote_address ", resolved.remoteAddr)
@@ -314,11 +318,11 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 	}
 
 	var listeners []net.Listener
-	if s.listenAddr != "" {
+	if s.listenAddr.IsValid() {
 		lc := net.ListenConfig{
-			Control: buildListenerControl(s.bindInterface, s.routingMark, s.peers, interfaceFinder),
+			Control: buildListenerControl(s.listenAddr.Addr(), s.bindInterface, s.routingMark, s.peers, interfaceFinder),
 		}
-		lis, err := lc.Listen(s.ctx, "tcp", s.listenAddr)
+		lis, err := lc.Listen(s.ctx, listenerNetwork(s.listenAddr.Addr()), s.listenAddr.String())
 		if err != nil {
 			return E.Cause(err, "listen BGP on ", s.listenAddr)
 		}
@@ -998,32 +1002,77 @@ func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.Interfac
 	return fn
 }
 
-func buildListenerControl(bindInterface string, routingMark uint32, peers []*peerController, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
-	var fn control.Func
-	if bindInterface != "" {
-		fn = control.Append(fn, control.BindToInterface(interfaceFinder, bindInterface, -1))
+func listenerNetwork(listenAddr netip.Addr) string {
+	if listenAddr.Is4() {
+		return "tcp4"
 	}
-	if routingMark > 0 {
-		fn = control.Append(fn, control.RoutingMark(routingMark))
+	if listenAddr.Is6() && !listenAddr.IsUnspecified() {
+		return "tcp6"
 	}
+	return "tcp"
+}
+
+func listenerAcceptsPeer(listenAddr, peerAddr netip.Addr) bool {
+	if !listenAddr.IsValid() || !peerAddr.IsValid() {
+		return false
+	}
+	if listenAddr.Is4() {
+		return peerAddr.Is4()
+	}
+	if listenAddr.IsUnspecified() {
+		// Dual-stack IPv6 wildcard ("::") accepts both IPv6 and IPv4 peers.
+		return true
+	}
+	return peerAddr.Is6()
+}
+
+func compatibleMD5Peers(listenAddr netip.Addr, peers []*peerController) []resolvedPeerConfig {
 	var md5Peers []resolvedPeerConfig
 	for _, p := range peers {
-		if p.cfg.md5Password != "" {
+		if p.cfg.md5Password != "" && listenerAcceptsPeer(listenAddr, p.cfg.remoteAddr) {
 			md5Peers = append(md5Peers, p.cfg)
 		}
 	}
+	return md5Peers
+}
+
+func buildListenerControl(listenAddr netip.Addr, bindInterface string, routingMark uint32, peers []*peerController, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
+	var fn control.Func
+	if bindInterface != "" {
+		bindIface := bindInterface
+		if bindFn := control.BindToInterface(interfaceFinder, bindIface, -1); bindFn != nil {
+			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+				if err := bindFn(network, address, conn); err != nil {
+					return E.Cause(err, "bind_interface ", bindIface)
+				}
+				return nil
+			})
+		}
+	}
+	if routingMark > 0 {
+		mark := routingMark
+		if markFn := control.RoutingMark(mark); markFn != nil {
+			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+				if err := markFn(network, address, conn); err != nil {
+					return E.Cause(err, "routing_mark ", mark)
+				}
+				return nil
+			})
+		}
+	}
+	md5Peers := compatibleMD5Peers(listenAddr, peers)
 	if len(md5Peers) > 0 {
 		fn = control.Append(fn, func(_, _ string, rawConn syscall.RawConn) error {
 			var setErr error
 			if err := rawConn.Control(func(fd uintptr) {
 				for _, p := range md5Peers {
 					if err := setSocketMD5(int(fd), p.remoteAddr, p.md5Password); err != nil {
-						setErr = err
+						setErr = E.Cause(err, "md5_password for ", p.remoteAddr)
 						return
 					}
 				}
 			}); err != nil {
-				return err
+				return E.Cause(err, "md5_password")
 			}
 			return setErr
 		})
