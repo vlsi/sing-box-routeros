@@ -2922,6 +2922,38 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "connect_retry_time must be positive")
 	})
+	t.Run("JSON peer allow_default_route false overrides service true and rejects default route at startup", func(t *testing.T) {
+		ctx := include.Context(context.Background())
+		var opts option.Options
+		raw := `{
+			"log": {"disabled": true},
+			"services": [
+				{
+					"type": "bgp",
+					"tag": "bgp-default-false",
+					"router_id": "192.0.2.1",
+					"local_as": 65001,
+					"allow_default_route": true,
+					"peers": [
+						{
+							"remote_address": "127.0.0.1",
+							"remote_as": 65002,
+							"prefixes": ["0.0.0.0/0"],
+							"allow_default_route": false
+						}
+					]
+				}
+			]
+		}`
+		require.NoError(t, sjson.UnmarshalContext(ctx, []byte(raw), &opts))
+		instance, err := box.New(box.Options{Context: ctx, Options: opts})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = instance.Close() })
+		err = instance.Start()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, bgp.ErrDefaultRouteDisallowed)
+	})
+
 	t.Run("JSON marshal and unmarshal round-trip preserves explicit empty list overrides while omitting nil fields", func(t *testing.T) {
 		ctx := include.Context(context.Background())
 		var orig option.Options
@@ -2933,8 +2965,10 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 					"router_id": "192.0.2.1",
 					"local_as": 65001,
 					"rule_set": ["svc-rs"],
+					"exclude_rule_set": [],
 					"exclude_prefixes": ["10.0.0.0/24"],
 					"communities": ["65001:100"],
+					"allow_default_route": true,
 					"peers": [
 						{
 							"remote_address": "127.0.0.1",
@@ -2946,7 +2980,8 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 							"remote_address": "::1",
 							"remote_as": 65001,
 							"rule_set": [],
-							"prefixes": ["203.0.113.0/24"]
+							"prefixes": ["203.0.113.0/24"],
+							"allow_default_route": false
 						}
 					]
 				}
@@ -2962,6 +2997,9 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 		require.Len(t, roundTripped.Services, 1)
 		bgpOpts, ok := roundTripped.Services[0].Options.(*option.BGPServiceOptions)
 		require.True(t, ok, "expected *option.BGPServiceOptions after round-trip")
+		assert.NotNil(t, bgpOpts.ExcludeRuleSet, "service-level explicit [] exclude_rule_set must survive marshal round-trip")
+		assert.Empty(t, bgpOpts.ExcludeRuleSet)
+		assert.Nil(t, bgpOpts.LargeCommunities, "omitted service-level large_communities must stay nil across marshal round-trip")
 		require.Len(t, bgpOpts.Peers, 2)
 
 		assert.Nil(t, bgpOpts.Peers[0].RuleSet, "omitted rule_set must stay nil across marshal round-trip")
@@ -2973,6 +3011,8 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 		assert.NotNil(t, bgpOpts.Peers[1].RuleSet, "explicit [] rule_set must survive marshal round-trip")
 		assert.Empty(t, bgpOpts.Peers[1].RuleSet)
 		assert.Nil(t, bgpOpts.Peers[1].ExcludePrefixes, "omitted exclude_prefixes must stay nil across marshal round-trip")
+		require.NotNil(t, bgpOpts.Peers[1].AllowDefaultRoute, "explicit allow_default_route=false must survive marshal round-trip")
+		assert.False(t, *bgpOpts.Peers[1].AllowDefaultRoute, "round-tripped allow_default_route must remain false")
 
 		// Typed-nil Options must marshal cleanly without panicking on a nil map.
 		nilOptsSvc := option.Service{

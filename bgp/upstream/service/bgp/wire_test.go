@@ -526,8 +526,8 @@ func TestWireEncodingEdgesBoundariesAndErrors(t *testing.T) {
 	})
 
 	t.Run("oversized attributes exceeding per-family path attribute budgets are rejected with exact limits", func(t *testing.T) {
-		// 1015 communities = 4060 bytes + 4-byte attr header + ORIGIN(4) + AS_PATH(10) + NEXT_HOP(7) = 4085 bytes > 4068.
-		// Test right above the per-family budgets (4068 for IPv4, 4031 for IPv6) as well as > 4077.
+		// Test right above the per-family budgets (4068 for IPv4, 4031 for IPv6)
+		// while still within the 4077-byte UPDATE body limit.
 		justOverV4 := make([]uint32, 1012) // 4048 + 4 + 4 + 10 + 7 = 4073 bytes (> 4068, <= 4077)
 		_, err4 := encodeRouteAttributes(routeAttributes{
 			origin:      0,

@@ -751,14 +751,24 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		assert.Equal(t, "tcp6", listenerNetwork(v6Loop))
 		assert.Equal(t, "tcp", listenerNetwork(v6Any))
 
-		assert.True(t, listenerAcceptsPeer(v4Any, peerV4))
-		assert.False(t, listenerAcceptsPeer(v4Any, peerV6))
-		assert.True(t, listenerAcceptsPeer(v4Loop, peerV4))
-		assert.False(t, listenerAcceptsPeer(v4Loop, peerV6))
-		assert.False(t, listenerAcceptsPeer(v6Loop, peerV4))
-		assert.True(t, listenerAcceptsPeer(v6Loop, peerV6))
-		assert.True(t, listenerAcceptsPeer(v6Any, peerV4))
-		assert.True(t, listenerAcceptsPeer(v6Any, peerV6))
+		acceptCases := []struct {
+			listen netip.Addr
+			peer   netip.Addr
+			want   bool
+		}{
+			{v4Any, peerV4, true},
+			{v4Any, peerV6, false},
+			{v4Loop, peerV4, true},
+			{v4Loop, peerV6, false},
+			{v6Loop, peerV4, false},
+			{v6Loop, peerV6, true},
+			{v6Any, peerV4, true},
+			{v6Any, peerV6, true},
+		}
+		for _, tc := range acceptCases {
+			assert.Equal(t, tc.want, listenerAcceptsPeer(tc.listen, tc.peer),
+				"listenerAcceptsPeer(%s, %s)", tc.listen, tc.peer)
+		}
 
 		pV4 := &peerController{cfg: resolvedPeerConfig{remoteAddr: peerV4, md5Password: "secret4"}}
 		pV6 := &peerController{cfg: resolvedPeerConfig{remoteAddr: peerV6, md5Password: "secret6"}}
@@ -773,6 +783,13 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 
 		// IPv6-only MD5 peer on IPv4 listener yields nil listener control (no incompatible MD5 hook).
 		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pV6}, nil))
+
+		// Listener control wraps MD5 errors with the option name and peer address.
+		md5LisCtrl := buildListenerControl(v4Any, "", 0, []*peerController{pV4}, nil)
+		require.NotNil(t, md5LisCtrl)
+		err := md5LisCtrl("tcp4", "0.0.0.0:179", noopRawConn{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "md5_password for 192.0.2.10")
 
 		// Listener control wraps bind_interface errors with the option name.
 		ctrl := buildListenerControl(v4Any, "no-such-bgp-iface-999", 0, nil, nil)
@@ -813,7 +830,8 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		assert.Equal(t, 0, autoDetectCalls, "explicit local_address must not invoke auto_detect_interface")
 		assert.Equal(t, 1, autoRedirectCalls)
 
-		// Explicit bind_interface overrides default_interface and auto_detect_interface.
+		// Explicit bind_interface overrides both default_interface and auto_detect_interface;
+		// explicit local_address also disables default_interface on outbound dials.
 		nmDefaultIface := &fakeNetworkManager{
 			finder:      control.NewDefaultInterfaceFinder(),
 			defaultOpts: adapter.NetworkOptions{BindInterface: "no-such-default-iface"},
@@ -823,15 +841,27 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		err := defDial("tcp4", "192.0.2.1:179", noopRawConn{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "default_interface no-such-default-iface")
+		assert.Nil(t, buildDialerControl(resolvedPeerConfig{
+			remoteAddr: netip.MustParseAddr("192.0.2.1"),
+			localAddr:  netip.MustParseAddr("192.0.2.2"),
+		}, nmDefaultIface), "explicit local_address must disable route.default_interface on outbound dialer")
 
+		autoDetectCalls = 0
+		nmBothIface := &fakeNetworkManager{
+			finder:      control.NewDefaultInterfaceFinder(),
+			autoDetect:  true,
+			autoDetectF: func(network, address string, conn syscall.RawConn) error { autoDetectCalls++; return nil },
+			defaultOpts: adapter.NetworkOptions{BindInterface: "no-such-default-iface"},
+		}
 		overrideDial := buildDialerControl(resolvedPeerConfig{
 			remoteAddr:    netip.MustParseAddr("192.0.2.1"),
 			bindInterface: "no-such-explicit-iface",
-		}, nmDefaultIface)
+		}, nmBothIface)
 		require.NotNil(t, overrideDial)
 		err = overrideDial("tcp4", "192.0.2.1:179", noopRawConn{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "bind_interface no-such-explicit-iface")
+		assert.Equal(t, 0, autoDetectCalls, "explicit bind_interface must suppress auto_detect_interface")
 
 		// Listener inherits default_interface only when listen address is unspecified.
 		unspecLis := buildListenerControl(netip.IPv4Unspecified(), "", 0, nil, nmDefaultIface)
@@ -840,6 +870,35 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "default_interface no-such-default-iface")
 		assert.Nil(t, buildListenerControl(netip.MustParseAddr("127.0.0.1"), "", 0, nil, nmDefaultIface))
+
+		// Negative control: route.default_mark without tun.auto_redirect does not report a conflict.
+		nmDefaultMarkOnly := &fakeNetworkManager{
+			finder:      control.NewDefaultInterfaceFinder(),
+			defaultOpts: adapter.NetworkOptions{RoutingMark: 0x100},
+		}
+		assert.NoError(t, validateAutoRedirectMarkConflict(0, nil, nmDefaultMarkOnly))
+		defMarkOnlyDial := buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.1")}, nmDefaultMarkOnly)
+		require.NotNil(t, defMarkOnlyDial)
+		if err := defMarkOnlyDial("tcp4", "192.0.2.1:179", noopRawConn{}); err != nil {
+			assert.NotContains(t, err.Error(), "tun.auto_redirect")
+		}
+		defMarkOnlyLis := buildListenerControl(netip.IPv4Unspecified(), "", 0, nil, nmDefaultMarkOnly)
+		require.NotNil(t, defMarkOnlyLis)
+		if err := defMarkOnlyLis("tcp4", "0.0.0.0:179", noopRawConn{}); err != nil {
+			assert.NotContains(t, err.Error(), "tun.auto_redirect")
+		}
+
+		// Negative control: tun.auto_redirect with zero routing_mark and zero default_mark reports no conflict.
+		nmAutoRedirNoMark := &fakeNetworkManager{
+			finder:        control.NewDefaultInterfaceFinder(),
+			autoRedirMark: 0x200,
+			autoRedirF:    func(network, address string, conn syscall.RawConn) error { return nil },
+		}
+		assert.NoError(t, validateAutoRedirectMarkConflict(0, []*peerController{{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.2")}}}, nmAutoRedirNoMark))
+		err = validateAutoRedirectMarkConflict(0x300, nil, nmAutoRedirNoMark)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "routing_mark")
+		assert.Contains(t, err.Error(), "tun.auto_redirect")
 
 		// default_mark and explicit routing_mark report conflicts when tun.auto_redirect is active.
 		nmAutoRedir := &fakeNetworkManager{
