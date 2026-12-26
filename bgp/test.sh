@@ -27,7 +27,14 @@ trap 'rm -rf "$work_dir"' EXIT
     CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags with_bgp ./service/bgp ./include ./option
 
     echo "=== Run corebgp fork tests with race detector ==="
-    go test -race -v -shuffle=on -count=1 github.com/jwhited/corebgp
+    set --
+    if [ "$(uname -s)" = Linux ]; then
+        skip=$(go run "$script_dir/check_tcp_md5_linux.go")
+        if [ -n "$skip" ]; then
+            set -- "$skip"
+        fi
+    fi
+    go test -race -v -shuffle=on -count=1 "$@" github.com/jwhited/corebgp
 
     echo "=== Run full BGP unit and local-peer integration tests with race detector ==="
     go test -race -v -shuffle=on -count=1 -tags with_bgp ./service/bgp/...
