@@ -554,10 +554,10 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 		}
 	}
 	if ipv6Enabled && !ipv6NextHop.IsValid() {
-		if localAddr.Is6() {
+		if isValidIPv6NextHop(localAddr) {
 			ipv6NextHop = localAddr
 		} else {
-			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("IPv6 family requires an IPv6 `next_hop` or IPv6 `local_address`")
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("IPv6 family requires a global IPv6 `next_hop` or global IPv6 `local_address`")
 		}
 	}
 
@@ -729,6 +729,10 @@ func mergeAnnouncementOptions(base, override option.BGPAnnouncementOptions) opti
 	return merged
 }
 
+func isValidIPv6NextHop(addr netip.Addr) bool {
+	return addr.Is6() && !addr.IsUnspecified() && !addr.IsMulticast() && !addr.IsLinkLocalUnicast() && addr.Zone() == ""
+}
+
 func parseNextHops(addrs []netip.Addr) (ipv4, ipv6 netip.Addr, err error) {
 	for _, raw := range addrs {
 		addr := raw.Unmap()
@@ -741,6 +745,9 @@ func parseNextHops(addrs []netip.Addr) (ipv4, ipv6 netip.Addr, err error) {
 			}
 			ipv4 = addr
 		} else {
+			if !isValidIPv6NextHop(addr) {
+				return netip.Addr{}, netip.Addr{}, E.New("IPv6 next_hop must be a global unicast address without a zone: ", raw)
+			}
 			if ipv6.IsValid() {
 				return netip.Addr{}, netip.Addr{}, E.New("at most one IPv6 next_hop is allowed")
 			}

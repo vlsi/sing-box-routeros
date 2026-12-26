@@ -1889,3 +1889,129 @@ func TestBGPService_LogsSessionAndDialDiagnostics(t *testing.T) {
 		assert.Equal(t, 1, logs.countMatching("FSM-out dial error"), "identical dial errors must not flood logs")
 	})
 }
+
+func TestBGPService_IPv6NextHopRejectsLinkLocalAndZone(t *testing.T) {
+	rejected := []struct {
+		name         string
+		localAddress *badoption.Addr
+		nextHop      badoption.Listable[netip.Addr]
+	}{
+		{
+			name:    "explicit link-local next_hop",
+			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("fe80::1")},
+		},
+		{
+			name:    "explicit zoned link-local next_hop",
+			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("fe80::1%eth0")},
+		},
+		{
+			name:    "explicit zoned global next_hop",
+			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1%eth0")},
+		},
+		{
+			name:         "link-local local_address fallback without explicit next_hop",
+			localAddress: addrPtr("fe80::1"),
+		},
+		{
+			name:         "zoned link-local local_address fallback without explicit next_hop",
+			localAddress: addrPtr("fe80::1%lo0"),
+		},
+	}
+
+	for _, tc := range rejected {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			_, err := box.New(box.Options{
+				Context: include.Context(context.Background()),
+				Options: option.Options{
+					Log: &option.LogOptions{Disabled: true},
+					Services: []option.Service{
+						{
+							Type: C.TypeBGP,
+							Tag:  "bgp-v6-nh",
+							Options: &option.BGPServiceOptions{
+								RouterID: addrPtr("192.0.2.1"),
+								LocalAS:  65001,
+								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+									Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("2001:db8:1::/48")},
+									Families: badoption.Listable[string]{"ipv6"},
+									NextHop:  tc.nextHop,
+								},
+								Peers: []option.BGPPeerOptions{
+									{
+										RemoteAddress: addrPtr("2001:db8::2"),
+										LocalAddress:  tc.localAddress,
+										RemoteAS:      65002,
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			assert.Error(t, err)
+		})
+	}
+
+	t.Run("accepts link-local local_address with explicit global IPv6 next_hop", func(t *testing.T) {
+		_, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-v6-nh-ok",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.1"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("2001:db8:1::/48")},
+								Families: badoption.Listable[string]{"ipv6"},
+								NextHop:  badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1")},
+							},
+							Peers: []option.BGPPeerOptions{
+								{
+									RemoteAddress: addrPtr("2001:db8::2"),
+									LocalAddress:  addrPtr("fe80::1%lo0"),
+									RemoteAS:      65002,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		assert.NoError(t, err)
+	})
+
+	t.Run("accepts global IPv6 local_address fallback without explicit next_hop", func(t *testing.T) {
+		_, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-v6-nh-fallback",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.1"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("2001:db8:1::/48")},
+								Families: badoption.Listable[string]{"ipv6"},
+							},
+							Peers: []option.BGPPeerOptions{
+								{
+									RemoteAddress: addrPtr("2001:db8::2"),
+									LocalAddress:  addrPtr("2001:db8::1"),
+									RemoteAS:      65002,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		assert.NoError(t, err)
+	})
+}
