@@ -46,15 +46,17 @@
  github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 --- a/option/service.go
 +++ b/option/service.go
-@@ -2,6 +2,7 @@
+@@ -23,6 +23,9 @@
+ type Service _Service
  
- import (
- 	"context"
-+	stdjson "encoding/json"
+ func (h *Service) MarshalJSONContext(ctx context.Context) ([]byte, error) {
++	if h.Type == C.TypeBGP {
++		return marshalServiceOptionsPreservingEmpty(ctx, (*_Service)(h), h.Options)
++	}
+ 	return badjson.MarshallObjectsContext(ctx, (*_Service)(h), h.Options)
+ }
  
- 	C "github.com/sagernet/sing-box/constant"
- 	"github.com/sagernet/sing-box/schema"
-@@ -47,7 +48,11 @@
+@@ -47,7 +50,11 @@
  	if !loaded {
  		return E.New("unknown inbound type: ", h.Type)
  	}
@@ -67,13 +69,38 @@
  	if err != nil {
  		return err
  	}
-@@ -64,3 +69,17 @@
+@@ -64,3 +71,42 @@
  		return registryUnion(builder, registry, []string{C.TypeCCM, C.TypeOCM}, true)
  	})
  }
 +
++func marshalServiceOptionsPreservingEmpty(ctx context.Context, header *_Service, options any) ([]byte, error) {
++	raw := make(map[string]json.RawMessage)
++	if options != nil {
++		optBytes, err := json.MarshalContext(ctx, options)
++		if err != nil {
++			return nil, err
++		}
++		if err := json.UnmarshalContext(ctx, optBytes, &raw); err != nil {
++			return nil, err
++		}
++	}
++	headerBytes, err := json.MarshalContext(ctx, header)
++	if err != nil {
++		return nil, err
++	}
++	var headerMap map[string]json.RawMessage
++	if err := json.UnmarshalContext(ctx, headerBytes, &headerMap); err != nil {
++		return nil, err
++	}
++	for k, v := range headerMap {
++		raw[k] = v
++	}
++	return json.MarshalContext(ctx, raw)
++}
++
 +func unmarshalServiceOptionsPreservingEmpty(ctx context.Context, content []byte, options any) error {
-+	var raw map[string]stdjson.RawMessage
++	var raw map[string]json.RawMessage
 +	if err := json.UnmarshalContext(ctx, content, &raw); err != nil {
 +		return err
 +	}

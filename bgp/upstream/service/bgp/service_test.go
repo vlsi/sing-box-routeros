@@ -2922,15 +2922,121 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "connect_retry_time must be positive")
 	})
+	t.Run("JSON marshal and unmarshal round-trip preserves explicit empty list overrides while omitting nil fields", func(t *testing.T) {
+		ctx := include.Context(context.Background())
+		var orig option.Options
+		rawIn := `{
+			"services": [
+				{
+					"type": "bgp",
+					"tag": "bgp-rt",
+					"router_id": "192.0.2.1",
+					"local_as": 65001,
+					"rule_set": ["svc-rs"],
+					"exclude_prefixes": ["10.0.0.0/24"],
+					"communities": ["65001:100"],
+					"peers": [
+						{
+							"remote_address": "127.0.0.1",
+							"remote_as": 65002,
+							"exclude_prefixes": [],
+							"communities": []
+						},
+						{
+							"remote_address": "::1",
+							"remote_as": 65001,
+							"rule_set": [],
+							"prefixes": ["203.0.113.0/24"]
+						}
+					]
+				}
+			]
+		}`
+		require.NoError(t, sjson.UnmarshalContext(ctx, []byte(rawIn), &orig))
+		marshaled, err := sjson.MarshalContext(ctx, orig)
+		require.NoError(t, err)
+		assert.NotContains(t, string(marshaled), `"large_communities"`, "nil list fields must remain omitted on marshal")
+
+		var roundTripped option.Options
+		require.NoError(t, sjson.UnmarshalContext(ctx, marshaled, &roundTripped))
+		require.Len(t, roundTripped.Services, 1)
+		bgpOpts, ok := roundTripped.Services[0].Options.(*option.BGPServiceOptions)
+		require.True(t, ok, "expected *option.BGPServiceOptions after round-trip")
+		require.Len(t, bgpOpts.Peers, 2)
+
+		assert.Nil(t, bgpOpts.Peers[0].RuleSet, "omitted rule_set must stay nil across marshal round-trip")
+		assert.NotNil(t, bgpOpts.Peers[0].ExcludePrefixes, "explicit [] exclude_prefixes must survive marshal round-trip")
+		assert.Empty(t, bgpOpts.Peers[0].ExcludePrefixes)
+		assert.NotNil(t, bgpOpts.Peers[0].Communities, "explicit [] communities must survive marshal round-trip")
+		assert.Empty(t, bgpOpts.Peers[0].Communities)
+
+		assert.NotNil(t, bgpOpts.Peers[1].RuleSet, "explicit [] rule_set must survive marshal round-trip")
+		assert.Empty(t, bgpOpts.Peers[1].RuleSet)
+		assert.Nil(t, bgpOpts.Peers[1].ExcludePrefixes, "omitted exclude_prefixes must stay nil across marshal round-trip")
+	})
 }
 
 func TestBGPService_SchemaGeneratesWithReferenceTags(t *testing.T) {
 	raw, err := schema.Generate(include.Context(context.Background()), reflect.TypeFor[option.Options]())
 	require.NoError(t, err)
-	text := string(raw)
-	assert.Contains(t, text, `"rule_set"`)
-	assert.Contains(t, text, `"exclude_rule_set"`)
-	assert.Contains(t, text, `"x-tag-reference": "rule_set"`)
+
+	var doc map[string]any
+	require.NoError(t, sjson.Unmarshal(raw, &doc))
+	defs, ok := doc["$defs"].(map[string]any)
+	require.True(t, ok, "schema must contain $defs")
+
+	serviceDef, ok := defs["Service"].(map[string]any)
+	require.True(t, ok, "schema $defs missing Service")
+	oneOf, ok := serviceDef["oneOf"].([]any)
+	require.True(t, ok, "schema $defs.Service missing oneOf")
+
+	var bgpServiceProps map[string]any
+	for _, entry := range oneOf {
+		obj, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		props, ok := obj["properties"].(map[string]any)
+		if !ok {
+			continue
+		}
+		typeProp, ok := props["type"].(map[string]any)
+		if ok && typeProp["const"] == C.TypeBGP {
+			bgpServiceProps = props
+			break
+		}
+	}
+	require.NotNil(t, bgpServiceProps, "schema $defs.Service.oneOf missing bgp variant")
+
+	peerDef, ok := defs["BGPPeerOptions"].(map[string]any)
+	require.True(t, ok, "schema $defs missing BGPPeerOptions")
+	peerProps, ok := peerDef["properties"].(map[string]any)
+	require.True(t, ok, "schema $defs.BGPPeerOptions missing properties")
+
+	assertRuleSetRef := func(owner string, props map[string]any) {
+		for _, field := range []string{"rule_set", "exclude_rule_set"} {
+			fieldSchema, ok := props[field].(map[string]any)
+			require.True(t, ok, "%s.properties missing %s", owner, field)
+			anyOf, ok := fieldSchema["anyOf"].([]any)
+			require.True(t, ok, "%s.properties.%s missing anyOf", owner, field)
+			require.Len(t, anyOf, 2, "%s.properties.%s expected scalar+array anyOf", owner, field)
+
+			scalarBranch, ok := anyOf[0].(map[string]any)
+			require.True(t, ok, "%s.properties.%s anyOf[0] must be object", owner, field)
+			assert.Equal(t, "rule_set", scalarBranch["x-tag-reference"],
+				"%s.properties.%s scalar branch must declare x-tag-reference=rule_set", owner, field)
+
+			arrayBranch, ok := anyOf[1].(map[string]any)
+			require.True(t, ok, "%s.properties.%s anyOf[1] must be object", owner, field)
+			items, ok := arrayBranch["items"].(map[string]any)
+			require.True(t, ok, "%s.properties.%s array branch missing items", owner, field)
+			assert.Equal(t, "rule_set", items["x-tag-reference"],
+				"%s.properties.%s array items must declare x-tag-reference=rule_set", owner, field)
+		}
+	}
+
+	assertRuleSetRef("Service(bgp)", bgpServiceProps)
+	assertRuleSetRef("BGPPeerOptions", peerProps)
 }
 
 func TestBGPService_ListenerFamilyAndPassivePeerCompatibility(t *testing.T) {
