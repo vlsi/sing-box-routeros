@@ -555,6 +555,33 @@ type recordingWarnLogger struct {
 	debugs   []string
 }
 
+type fakeNetworkManager struct {
+	adapter.NetworkManager
+	finder        control.InterfaceFinder
+	autoDetect    bool
+	autoDetectF   control.Func
+	defaultOpts   adapter.NetworkOptions
+	autoRedirMark uint32
+	autoRedirF    control.Func
+}
+
+func (f *fakeNetworkManager) InterfaceFinder() control.InterfaceFinder { return f.finder }
+func (f *fakeNetworkManager) AutoDetectInterface() bool                { return f.autoDetect }
+func (f *fakeNetworkManager) AutoDetectInterfaceFunc() control.Func    { return f.autoDetectF }
+func (f *fakeNetworkManager) DefaultOptions() adapter.NetworkOptions   { return f.defaultOpts }
+func (f *fakeNetworkManager) AutoRedirectOutputMark() uint32           { return f.autoRedirMark }
+func (f *fakeNetworkManager) AutoRedirectOutputMarkFunc() control.Func { return f.autoRedirF }
+
+type noopRawConn struct{}
+
+func (noopRawConn) Control(fn func(fd uintptr)) error { fn(0); return nil }
+func (noopRawConn) Read(fn func(fd uintptr) bool) error {
+	return nil
+}
+func (noopRawConn) Write(fn func(fd uintptr) bool) error {
+	return nil
+}
+
 func (l *recordingWarnLogger) Warn(args ...any) {
 	var b strings.Builder
 	for _, arg := range args {
@@ -652,7 +679,7 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		ctrl4 := buildDialerControl(resolvedPeerConfig{
 			remoteAddr: netip.MustParseAddr("127.0.0.1"),
 			ttl:        7,
-		}, control.NewDefaultInterfaceFinder())
+		}, nil)
 		require.NotNil(t, ctrl4)
 
 		d4 := &net.Dialer{Control: ctrl4}
@@ -685,7 +712,7 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		ctrl6 := buildDialerControl(resolvedPeerConfig{
 			remoteAddr: netip.MustParseAddr("::1"),
 			ttl:        11,
-		}, control.NewDefaultInterfaceFinder())
+		}, nil)
 		require.NotNil(t, ctrl6)
 
 		d6 := &net.Dialer{Control: ctrl6}
@@ -705,20 +732,19 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 	})
 
 	t.Run("buildDialerControl and buildListenerControl return nil when unset and non-nil when configured", func(t *testing.T) {
-		finder := control.NewDefaultInterfaceFinder()
-		assert.Nil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")}, finder))
-		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), bindInterface: "lo0"}, finder))
-		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"}, finder))
+		assert.Nil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")}, nil))
+		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), bindInterface: "lo0"}, nil))
+		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"}, nil))
 
 		pNoMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")})
 		pWithMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"})
 		v4Any := netip.IPv4Unspecified()
-		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pNoMD5}, finder))
-		assert.NotNil(t, buildListenerControl(v4Any, "lo0", 0, []*peerController{pNoMD5}, finder))
-		assert.NotNil(t, buildListenerControl(v4Any, "", 0, []*peerController{pWithMD5}, finder))
+		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pNoMD5}, nil))
+		assert.NotNil(t, buildListenerControl(v4Any, "lo0", 0, []*peerController{pNoMD5}, nil))
+		assert.NotNil(t, buildListenerControl(v4Any, "", 0, []*peerController{pWithMD5}, nil))
 		if runtime.GOOS == "linux" {
-			assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), routingMark: 1}, finder))
-			assert.NotNil(t, buildListenerControl(v4Any, "", 1, []*peerController{pNoMD5}, finder))
+			assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), routingMark: 1}, nil))
+			assert.NotNil(t, buildListenerControl(v4Any, "", 1, []*peerController{pNoMD5}, nil))
 		}
 	})
 
@@ -756,11 +782,10 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		assert.Len(t, compatibleMD5Peers(v6Any, all), 2)
 
 		// IPv6-only MD5 peer on IPv4 listener yields nil listener control (no incompatible MD5 hook).
-		finder := control.NewDefaultInterfaceFinder()
-		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pV6}, finder))
+		assert.Nil(t, buildListenerControl(v4Any, "", 0, []*peerController{pV6}, nil))
 
 		// Listener control wraps bind_interface errors with the option name.
-		ctrl := buildListenerControl(v4Any, "no-such-bgp-iface-999", 0, nil, finder)
+		ctrl := buildListenerControl(v4Any, "no-such-bgp-iface-999", 0, nil, nil)
 		require.NotNil(t, ctrl)
 		lc := net.ListenConfig{Control: ctrl}
 		lis, err := lc.Listen(context.Background(), "tcp4", "192.0.2.1:0")
@@ -769,6 +794,83 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		}
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "bind_interface no-such-bgp-iface-999")
+	})
+
+	t.Run("NetworkManager defaults inherit with explicit overrides and auto_redirect checks", func(t *testing.T) {
+		var autoDetectCalls, autoRedirectCalls int
+		nm := &fakeNetworkManager{
+			finder:      control.NewDefaultInterfaceFinder(),
+			autoDetect:  true,
+			autoDetectF: func(network, address string, conn syscall.RawConn) error { autoDetectCalls++; return nil },
+			autoRedirF:  func(network, address string, conn syscall.RawConn) error { autoRedirectCalls++; return nil },
+		}
+
+		// Dialer without bind_interface or local_address inherits auto_detect_interface and auto_redirect output mark.
+		dialFn := buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.1")}, nm)
+		require.NotNil(t, dialFn)
+		require.NoError(t, dialFn("tcp4", "192.0.2.1:179", nil))
+		assert.Equal(t, 1, autoDetectCalls)
+		assert.Equal(t, 1, autoRedirectCalls)
+
+		// Explicit local_address disables auto_detect_interface while keeping auto_redirect output mark.
+		autoDetectCalls, autoRedirectCalls = 0, 0
+		dialWithLocal := buildDialerControl(resolvedPeerConfig{
+			remoteAddr: netip.MustParseAddr("192.0.2.1"),
+			localAddr:  netip.MustParseAddr("192.0.2.2"),
+		}, nm)
+		require.NotNil(t, dialWithLocal)
+		require.NoError(t, dialWithLocal("tcp4", "192.0.2.1:179", nil))
+		assert.Equal(t, 0, autoDetectCalls, "explicit local_address must not invoke auto_detect_interface")
+		assert.Equal(t, 1, autoRedirectCalls)
+
+		// Explicit bind_interface overrides default_interface and auto_detect_interface.
+		nmDefaultIface := &fakeNetworkManager{
+			finder:      control.NewDefaultInterfaceFinder(),
+			defaultOpts: adapter.NetworkOptions{BindInterface: "no-such-default-iface"},
+		}
+		defDial := buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.1")}, nmDefaultIface)
+		require.NotNil(t, defDial)
+		err := defDial("tcp4", "192.0.2.1:179", noopRawConn{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "default_interface no-such-default-iface")
+
+		overrideDial := buildDialerControl(resolvedPeerConfig{
+			remoteAddr:    netip.MustParseAddr("192.0.2.1"),
+			bindInterface: "no-such-explicit-iface",
+		}, nmDefaultIface)
+		require.NotNil(t, overrideDial)
+		err = overrideDial("tcp4", "192.0.2.1:179", noopRawConn{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bind_interface no-such-explicit-iface")
+
+		// Listener inherits default_interface only when listen address is unspecified.
+		unspecLis := buildListenerControl(netip.IPv4Unspecified(), "", 0, nil, nmDefaultIface)
+		require.NotNil(t, unspecLis)
+		err = unspecLis("tcp4", "0.0.0.0:179", noopRawConn{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "default_interface no-such-default-iface")
+		assert.Nil(t, buildListenerControl(netip.MustParseAddr("127.0.0.1"), "", 0, nil, nmDefaultIface))
+
+		// default_mark and explicit routing_mark report conflicts when tun.auto_redirect is active.
+		nmAutoRedir := &fakeNetworkManager{
+			finder:        control.NewDefaultInterfaceFinder(),
+			defaultOpts:   adapter.NetworkOptions{RoutingMark: 0x100},
+			autoRedirMark: 0x200,
+			autoRedirF:    func(network, address string, conn syscall.RawConn) error { autoRedirectCalls++; return nil },
+		}
+		defMarkDial := buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.1")}, nmAutoRedir)
+		require.NotNil(t, defMarkDial)
+		err = defMarkDial("tcp4", "192.0.2.1:179", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "route.default_mark")
+		assert.Contains(t, err.Error(), "tun.auto_redirect")
+
+		explicitMarkLis := buildListenerControl(netip.IPv4Unspecified(), "", 0x300, nil, nmAutoRedir)
+		require.NotNil(t, explicitMarkLis)
+		err = explicitMarkLis("tcp4", "0.0.0.0:179", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "routing_mark")
+		assert.Contains(t, err.Error(), "tun.auto_redirect")
 	})
 
 	t.Run("non-Linux rejects md5_password and routing_mark", func(t *testing.T) {

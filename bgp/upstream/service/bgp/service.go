@@ -284,13 +284,6 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 		return E.Cause(err, "create BGP server")
 	}
 
-	var interfaceFinder control.InterfaceFinder
-	if s.network != nil {
-		interfaceFinder = s.network.InterfaceFinder()
-	} else {
-		interfaceFinder = control.NewDefaultInterfaceFinder()
-	}
-
 	for _, ctrl := range s.peers {
 		peerOpts := []corebgp.PeerOption{
 			corebgp.WithPort(int(ctrl.cfg.remotePort)),
@@ -304,7 +297,7 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 		if ctrl.cfg.localAddr.IsValid() {
 			peerOpts = append(peerOpts, corebgp.WithLocalAddress(ctrl.cfg.localAddr))
 		}
-		if dialControl := buildDialerControl(ctrl.cfg, interfaceFinder); dialControl != nil {
+		if dialControl := buildDialerControl(ctrl.cfg, s.network); dialControl != nil {
 			peerOpts = append(peerOpts, corebgp.WithDialerControl(dialControl))
 		}
 		err = server.AddPeer(corebgp.PeerConfig{
@@ -320,7 +313,7 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 	var listeners []net.Listener
 	if s.listenAddr.IsValid() {
 		lc := net.ListenConfig{
-			Control: buildListenerControl(s.listenAddr.Addr(), s.bindInterface, s.routingMark, s.peers, interfaceFinder),
+			Control: buildListenerControl(s.listenAddr.Addr(), s.bindInterface, s.routingMark, s.peers, s.network),
 		}
 		lis, err := lc.Listen(s.ctx, listenerNetwork(s.listenAddr.Addr()), s.listenAddr.String())
 		if err != nil {
@@ -943,7 +936,59 @@ func validateMD5Password(password string, supported bool) error {
 	return nil
 }
 
-func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
+func interfaceFinderFromNetworkManager(networkManager adapter.NetworkManager) control.InterfaceFinder {
+	if networkManager != nil {
+		if finder := networkManager.InterfaceFinder(); finder != nil {
+			return finder
+		}
+	}
+	return control.NewDefaultInterfaceFinder()
+}
+
+func routingMarkControl(networkManager adapter.NetworkManager, mark uint32, isDefault bool) control.Func {
+	markFn := control.RoutingMark(mark)
+	if networkManager == nil && markFn == nil {
+		return nil
+	}
+	label := "routing_mark "
+	if isDefault {
+		label = "default_mark "
+	}
+	return func(network, address string, conn syscall.RawConn) error {
+		if networkManager != nil && networkManager.AutoRedirectOutputMark() != 0 {
+			if isDefault {
+				return E.New("`route.default_mark` is conflict with `tun.auto_redirect`")
+			}
+			return E.New("`routing_mark` is conflict with `tun.auto_redirect`")
+		}
+		if markFn == nil {
+			return nil
+		}
+		if err := markFn(network, address, conn); err != nil {
+			return E.Cause(err, label, mark)
+		}
+		return nil
+	}
+}
+
+func appendAutoRedirectMarkControl(fn control.Func, networkManager adapter.NetworkManager) control.Func {
+	if networkManager == nil {
+		return fn
+	}
+	markFn := networkManager.AutoRedirectOutputMarkFunc()
+	if markFn == nil {
+		return fn
+	}
+	return control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+		if err := markFn(network, address, conn); err != nil {
+			return E.Cause(err, "auto_redirect_output_mark")
+		}
+		return nil
+	})
+}
+
+func buildDialerControl(cfg resolvedPeerConfig, networkManager adapter.NetworkManager) func(network, address string, c syscall.RawConn) error {
+	interfaceFinder := interfaceFinderFromNetworkManager(networkManager)
 	var fn control.Func
 	if cfg.bindInterface != "" {
 		bindIface := cfg.bindInterface
@@ -955,18 +1000,35 @@ func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.Interfac
 				return nil
 			})
 		}
-	}
-	if cfg.routingMark > 0 {
-		mark := cfg.routingMark
-		if markFn := control.RoutingMark(mark); markFn != nil {
-			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
-				if err := markFn(network, address, conn); err != nil {
-					return E.Cause(err, "routing_mark ", mark)
-				}
-				return nil
-			})
+	} else if networkManager != nil && !cfg.localAddr.IsValid() {
+		defaultOpts := networkManager.DefaultOptions()
+		if networkManager.AutoDetectInterface() {
+			if bindFn := networkManager.AutoDetectInterfaceFunc(); bindFn != nil {
+				fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+					if err := bindFn(network, address, conn); err != nil {
+						return E.Cause(err, "auto_detect_interface")
+					}
+					return nil
+				})
+			}
+		} else if defaultOpts.BindInterface != "" {
+			bindIface := defaultOpts.BindInterface
+			if bindFn := control.BindToInterface(interfaceFinder, bindIface, -1); bindFn != nil {
+				fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+					if err := bindFn(network, address, conn); err != nil {
+						return E.Cause(err, "default_interface ", bindIface)
+					}
+					return nil
+				})
+			}
 		}
 	}
+	if cfg.routingMark > 0 {
+		fn = control.Append(fn, routingMarkControl(networkManager, cfg.routingMark, false))
+	} else if networkManager != nil && networkManager.DefaultOptions().RoutingMark != 0 {
+		fn = control.Append(fn, routingMarkControl(networkManager, networkManager.DefaultOptions().RoutingMark, true))
+	}
+	fn = appendAutoRedirectMarkControl(fn, networkManager)
 	if cfg.ttl > 0 {
 		isV4 := cfg.remoteAddr.Is4()
 		ttl := cfg.ttl
@@ -1036,7 +1098,8 @@ func compatibleMD5Peers(listenAddr netip.Addr, peers []*peerController) []resolv
 	return md5Peers
 }
 
-func buildListenerControl(listenAddr netip.Addr, bindInterface string, routingMark uint32, peers []*peerController, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
+func buildListenerControl(listenAddr netip.Addr, bindInterface string, routingMark uint32, peers []*peerController, networkManager adapter.NetworkManager) func(network, address string, c syscall.RawConn) error {
+	interfaceFinder := interfaceFinderFromNetworkManager(networkManager)
 	var fn control.Func
 	if bindInterface != "" {
 		bindIface := bindInterface
@@ -1048,18 +1111,24 @@ func buildListenerControl(listenAddr netip.Addr, bindInterface string, routingMa
 				return nil
 			})
 		}
-	}
-	if routingMark > 0 {
-		mark := routingMark
-		if markFn := control.RoutingMark(mark); markFn != nil {
-			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
-				if err := markFn(network, address, conn); err != nil {
-					return E.Cause(err, "routing_mark ", mark)
-				}
-				return nil
-			})
+	} else if networkManager != nil && listenAddr.IsUnspecified() {
+		if defaultIface := networkManager.DefaultOptions().BindInterface; defaultIface != "" {
+			if bindFn := control.BindToInterface(interfaceFinder, defaultIface, -1); bindFn != nil {
+				fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+					if err := bindFn(network, address, conn); err != nil {
+						return E.Cause(err, "default_interface ", defaultIface)
+					}
+					return nil
+				})
+			}
 		}
 	}
+	if routingMark > 0 {
+		fn = control.Append(fn, routingMarkControl(networkManager, routingMark, false))
+	} else if networkManager != nil && networkManager.DefaultOptions().RoutingMark != 0 {
+		fn = control.Append(fn, routingMarkControl(networkManager, networkManager.DefaultOptions().RoutingMark, true))
+	}
+	fn = appendAutoRedirectMarkControl(fn, networkManager)
 	md5Peers := compatibleMD5Peers(listenAddr, peers)
 	if len(md5Peers) > 0 {
 		fn = control.Append(fn, func(_, _ string, rawConn syscall.RawConn) error {
