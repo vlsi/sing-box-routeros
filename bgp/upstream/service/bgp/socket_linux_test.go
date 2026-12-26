@@ -17,7 +17,10 @@ func TestTCPMD5GatewayConnection(t *testing.T) {
 	addr := netip.MustParseAddr("127.0.0.1")
 	cfg := resolvedPeerConfig{remoteAddr: addr, md5Password: "test"}
 	peers := []*peerController{{cfg: cfg}}
-	lc := net.ListenConfig{Control: buildListenerControl(addr, "", 0, peers, nil)}
+	t.Setenv("GODEBUG", "multipathtcp=2")
+	service := Service{listenAddr: netip.AddrPortFrom(addr, 0), peers: peers}
+	lc := service.listenerConfig()
+	require.False(t, lc.MultipathTCP())
 	require.NotNil(t, lc.Control)
 	listener, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	if errors.Is(err, syscall.ENOPROTOOPT) {

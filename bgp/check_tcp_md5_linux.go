@@ -22,8 +22,10 @@ func main() {
 	if err := syscall.Listen(fd, 1); err != nil {
 		panic(err)
 	}
-	if err := corebgp.SetTCPMD5Signature(fd, netip.MustParseAddr("127.0.0.1"), 32, "test"); err != nil {
+	if err := corebgp.SetTCPMD5Signature(fd, netip.MustParseAddr("127.0.0.1"), 32, "test"); err == syscall.ENOPROTOOPT {
 		fmt.Fprintln(os.Stderr, "Skipping TestSetTCPMD5Signature: setting TCP MD5 after listen failed:", err)
 		fmt.Println("-skip=^TestSetTCPMD5Signature$")
+	} else if err != nil {
+		panic(err)
 	}
 }

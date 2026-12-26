@@ -34,7 +34,8 @@ trap 'rm -rf "$work_dir"' EXIT
             set -- "$skip"
         fi
     fi
-    go test -race -v -shuffle=on -count=1 "$@" github.com/jwhited/corebgp
+    # corebgp's TCP MD5 test uses net.Listen, which defaults to MPTCP on Go 1.24+.
+    GODEBUG="${GODEBUG:+$GODEBUG,}multipathtcp=0" go test -race -v -shuffle=on -count=1 "$@" github.com/jwhited/corebgp
 
     echo "=== Run full BGP unit and local-peer integration tests with race detector ==="
     go test -race -v -shuffle=on -count=1 -tags with_bgp ./service/bgp/...

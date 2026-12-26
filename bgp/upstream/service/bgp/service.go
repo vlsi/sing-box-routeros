@@ -329,9 +329,7 @@ func (s *Service) startServer(scope *adapter.Scope) error {
 
 	var listeners []net.Listener
 	if s.listenAddr.IsValid() {
-		lc := net.ListenConfig{
-			Control: buildListenerControl(s.listenAddr.Addr(), s.bindInterface, s.routingMark, s.peers, s.network),
-		}
+		lc := s.listenerConfig()
 		lis, err := lc.Listen(s.ctx, listenerNetwork(s.listenAddr.Addr()), s.listenAddr.String())
 		if err != nil {
 			return E.Cause(err, "listen BGP on ", s.listenAddr)
@@ -1112,6 +1110,18 @@ func compatibleMD5Peers(listenAddr netip.Addr, peers []*peerController) []resolv
 		}
 	}
 	return md5Peers
+}
+
+func (s *Service) listenerConfig() net.ListenConfig {
+	addr := s.listenAddr.Addr()
+	lc := net.ListenConfig{
+		Control: buildListenerControl(addr, s.bindInterface, s.routingMark, s.peers, s.network),
+	}
+	// TCP_MD5SIG_EXT requires a plain TCP socket on Linux.
+	if len(compatibleMD5Peers(addr, s.peers)) > 0 {
+		lc.SetMultipathTCP(false)
+	}
+	return lc
 }
 
 func buildListenerControl(listenAddr netip.Addr, bindInterface string, routingMark uint32, peers []*peerController, networkManager adapter.NetworkManager) func(network, address string, c syscall.RawConn) error {
