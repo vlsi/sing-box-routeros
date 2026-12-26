@@ -274,7 +274,28 @@ func (s *Service) newCoreBGPLogger() corebgp.Logger {
 	}
 }
 
+func validateAutoRedirectMarkConflict(listenMark uint32, peers []*peerController, networkManager adapter.NetworkManager) error {
+	if networkManager == nil || networkManager.AutoRedirectOutputMark() == 0 {
+		return nil
+	}
+	if listenMark != 0 {
+		return E.New("`routing_mark` is conflict with `tun.auto_redirect`")
+	}
+	for _, ctrl := range peers {
+		if !ctrl.cfg.passive && ctrl.cfg.routingMark != 0 {
+			return E.New("`routing_mark` is conflict with `tun.auto_redirect`")
+		}
+	}
+	if networkManager.DefaultOptions().RoutingMark != 0 {
+		return E.New("`route.default_mark` is conflict with `tun.auto_redirect`")
+	}
+	return nil
+}
+
 func (s *Service) startServer(scope *adapter.Scope) error {
+	if err := validateAutoRedirectMarkConflict(s.routingMark, s.peers, s.network); err != nil {
+		return err
+	}
 	server, err := corebgp.NewServer(s.routerID, corebgp.WithLogger(s.newCoreBGPLogger()))
 	if err != nil {
 		return E.Cause(err, "create BGP server")

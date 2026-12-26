@@ -861,6 +861,23 @@ func TestSocketOptionsAndControlHooks(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "routing_mark")
 		assert.Contains(t, err.Error(), "tun.auto_redirect")
+
+		// Active-only service startup must fail immediately when tun.auto_redirect conflicts with routing_mark or default_mark.
+		activeOnlySvc := &Service{
+			routerID: netip.MustParseAddr("192.0.2.1"),
+			network:  nmAutoRedir,
+			peers:    []*peerController{{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("192.0.2.2")}}},
+		}
+		err = activeOnlySvc.startServer(&adapter.Scope{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "route.default_mark")
+		assert.Contains(t, err.Error(), "tun.auto_redirect")
+
+		activeOnlySvc.peers[0].cfg.routingMark = 0x300
+		err = activeOnlySvc.startServer(&adapter.Scope{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "routing_mark")
+		assert.Contains(t, err.Error(), "tun.auto_redirect")
 	})
 
 	t.Run("non-Linux rejects md5_password and routing_mark", func(t *testing.T) {
