@@ -231,3 +231,44 @@ func TestDiffIPv4_ExactDeltaAcrossMergeSplitAndUnchanged(t *testing.T) {
 	assert.Equal(t, []string{"10.0.0.0/23", "192.0.2.0/24"}, added)
 	assert.Equal(t, []string{"10.0.0.0/24", "10.2.0.0/24", "192.0.2.0/23"}, removed)
 }
+
+func TestNormalizePrefix_PreservesIPv4MappedIPv6Family(t *testing.T) {
+	t.Run("ipv4-mapped prefixes stay in IPv6 family and mask host bits", func(t *testing.T) {
+		assert.Equal(t, netip.MustParsePrefix("::ffff:0:0/96"), normalizePrefix(netip.MustParsePrefix("::ffff:0:0/96")))
+		assert.Equal(t, netip.MustParsePrefix("::/64"), normalizePrefix(netip.MustParsePrefix("::ffff:192.0.2.0/64")))
+		assert.Equal(t, netip.MustParsePrefix("::ffff:10.0.0.0/120"), normalizePrefix(netip.MustParsePrefix("::ffff:10.0.0.5/120")))
+		assert.Equal(t, netip.MustParsePrefix("192.0.2.0/24"), normalizePrefix(netip.MustParsePrefix("192.0.2.5/24")))
+	})
+
+	t.Run("dual-stack snapshot keeps ipv4 strictly sorted and diff-stable", func(t *testing.T) {
+		set := mustIPSet(t, "192.0.2.0/24", "::ffff:10.0.0.0/120")
+		snap, err := buildPrefixSnapshot([]*netipx.IPSet{set}, nil, nil, nil, defaultTestPolicy())
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"192.0.2.0/24"}, ipv4Strings(snap.ipv4))
+		assert.Equal(t, []string{"::ffff:10.0.0.0/120"}, ipv6Strings(snap.ipv6))
+
+		var added, removed int
+		require.NoError(t, diffIPv4Added(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { added++; return nil }))
+		require.NoError(t, diffIPv4Removed(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { removed++; return nil }))
+		assert.Equal(t, 0, added)
+		assert.Equal(t, 0, removed)
+	})
+
+	t.Run("ipv4-mapped /96 succeeds with allow_default_route=false", func(t *testing.T) {
+		set := mustIPSet(t, "192.0.2.0/24", "::ffff:0:0/96")
+		snap, err := buildPrefixSnapshot([]*netipx.IPSet{set}, nil, nil, nil, defaultTestPolicy())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"192.0.2.0/24"}, ipv4Strings(snap.ipv4))
+		assert.Equal(t, []string{"::ffff:0.0.0.0/96"}, ipv6Strings(snap.ipv6))
+	})
+
+	t.Run("ipv6-only policy does not leak ipv4-mapped prefix into ipv4 snapshot", func(t *testing.T) {
+		policy := defaultTestPolicy()
+		policy.ipv4Enabled = false
+		snap, err := buildPrefixSnapshot(nil, []netip.Prefix{netip.MustParsePrefix("::ffff:10.0.0.0/120")}, nil, nil, policy)
+		require.NoError(t, err)
+		assert.Empty(t, snap.ipv4)
+		assert.Equal(t, []string{"::ffff:10.0.0.0/120"}, ipv6Strings(snap.ipv6))
+	})
+}

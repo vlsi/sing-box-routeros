@@ -236,15 +236,6 @@ func normalizePrefix(p netip.Prefix) netip.Prefix {
 	if !p.IsValid() {
 		return p
 	}
-	addr := p.Addr()
-	if addr.Is4In6() {
-		unmapped := addr.Unmap()
-		bits := p.Bits() - 96
-		if bits < 0 {
-			bits = 0
-		}
-		return netip.PrefixFrom(unmapped, bits).Masked()
-	}
 	return p.Masked()
 }
 
