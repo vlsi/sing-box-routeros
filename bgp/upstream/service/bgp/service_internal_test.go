@@ -455,6 +455,51 @@ func TestPeerController_SendDeltaMakeBeforeBreakOrder(t *testing.T) {
 	assert.Empty(t, u3.ipv6NLRI)
 }
 
+type recordingWarnLogger struct {
+	log.ContextLogger
+	warnings []string
+}
+
+func (l *recordingWarnLogger) Warn(args ...any) {
+	var b strings.Builder
+	for _, arg := range args {
+		if s, ok := arg.(string); ok {
+			b.WriteString(s)
+		}
+	}
+	l.warnings = append(l.warnings, b.String())
+}
+
+func TestPeerController_HandleInboundUpdateIgnoresEoRAndWarnsOnceOnNonEoR(t *testing.T) {
+	logger := &recordingWarnLogger{ContextLogger: log.NewNOPFactory().Logger()}
+	sess := &peerSession{
+		controller: &peerController{logger: logger},
+	}
+	peer := corebgp.PeerConfig{RemoteAddress: netip.MustParseAddr("127.0.0.1")}
+
+	// IPv4 and IPv6 End-of-RIB markers must emit zero warnings.
+	assert.Nil(t, sess.handleInboundUpdate(peer, []byte{0x00, 0x00, 0x00, 0x00}))
+	assert.Nil(t, sess.handleInboundUpdate(peer, []byte{
+		0x00, 0x00, // withdrawn len = 0
+		0x00, 0x06, // path attr len = 6
+		0x80, 15, 3, 0, 2, 1, // MP_UNREACH_NLRI IPv6 unicast empty
+	}))
+	assert.Empty(t, logger.warnings, "End-of-RIB markers must not emit inbound UPDATE warnings")
+
+	// Non-EoR inbound UPDATEs must emit exactly one warning per session.
+	nonEoR := []byte{
+		0x00, 0x00,
+		0x00, 0x14,
+		0x40, 0x01, 0x01, 0x00,
+		0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfd, 0xea,
+		0x40, 0x03, 0x04, 192, 0, 2, 254,
+		0x18, 198, 51, 100,
+	}
+	assert.Nil(t, sess.handleInboundUpdate(peer, nonEoR))
+	assert.Nil(t, sess.handleInboundUpdate(peer, nonEoR))
+	assert.Len(t, logger.warnings, 1, "repeated non-EoR inbound UPDATEs must warn once per session")
+}
+
 func TestSocketOptionsAndControlHooks(t *testing.T) {
 	t.Run("setSocketTTL sets IP_TTL on IPv4 and IPV6_UNICAST_HOPS on IPv6", func(t *testing.T) {
 		if !platformSupportsTTL {

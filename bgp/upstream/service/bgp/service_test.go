@@ -1498,7 +1498,7 @@ func makeBulkTestPrefixes(count int) badoption.Listable[netip.Prefix] {
 	return prefixes
 }
 
-func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.Box, net.Conn) {
+func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.Box, net.Conn, *capturingLogWriter) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -1506,10 +1506,11 @@ func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.B
 	peerPort := uint16(lis.Addr().(*net.TCPAddr).Port)
 
 	maxPfx := uint32(prefixCount + 100)
+	logs := &capturingLogWriter{}
 	instance, err := box.New(box.Options{
 		Context: include.Context(context.Background()),
 		Options: option.Options{
-			Log: &option.LogOptions{Disabled: true},
+			Log: &option.LogOptions{Level: "info", DisableColor: true},
 			Services: []option.Service{
 				{
 					Type: C.TypeBGP,
@@ -1535,6 +1536,7 @@ func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.B
 				},
 			},
 		},
+		PlatformLogWriter: logs,
 	})
 	require.NoError(t, err)
 	require.NoError(t, instance.Start())
@@ -1558,7 +1560,7 @@ func startStalledRawPeer(t *testing.T, holdTime uint16, prefixCount int) (*box.B
 
 	// Allow sing-box to fill the loopback TCP send buffer and block in WriteUpdate.
 	time.Sleep(300 * time.Millisecond)
-	return instance, conn
+	return instance, conn, logs
 }
 
 func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
@@ -1567,7 +1569,7 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 	const bulkCount = 250000
 
 	t.Run("Box.Close completes promptly on stalled peer with hold_time=0", func(t *testing.T) {
-		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+		instance, conn, _ := startStalledRawPeer(t, 0, bulkCount)
 		closeDone := make(chan error, 1)
 		go func() {
 			closeDone <- instance.Close()
@@ -1583,7 +1585,7 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 	})
 
 	t.Run("Box.Close completes promptly on stalled peer with hold_time=3s", func(t *testing.T) {
-		instance, conn := startStalledRawPeer(t, 3, bulkCount)
+		instance, conn, _ := startStalledRawPeer(t, 3, bulkCount)
 		closeDone := make(chan error, 1)
 		go func() {
 			closeDone <- instance.Close()
@@ -1599,7 +1601,7 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 	})
 
 	t.Run("stalled peer sending malformed header disconnects promptly", func(t *testing.T) {
-		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+		instance, conn, logs := startStalledRawPeer(t, 0, bulkCount)
 
 		bad := make([]byte, 19)
 		bad[17] = 19
@@ -1607,15 +1609,13 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 		_, err := conn.Write(bad)
 		require.NoError(t, err)
 
-		// Drain buffered bytes until the server closes the TCP connection.
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
-		buf := make([]byte, 64*1024)
-		for {
-			_, readErr := conn.Read(buf)
-			if readErr != nil {
-				assert.ErrorIs(t, readErr, io.EOF)
-				break
-			}
+		// Keep the peer socket completely unread so the TCP send buffer stays
+		// saturated while sing-box tears down the session.
+		if !assert.Eventually(t, func() bool {
+			return logs.countMatching("peer 127.0.0.1 session closed") >= 1 &&
+				logs.hasWarningMatching("Message Header Error")
+		}, 3*time.Second, 20*time.Millisecond) {
+			t.Fatalf("stalled peer did not tear down on malformed header; logs=%v", logs.allMessages())
 		}
 
 		closeDone := make(chan error, 1)
@@ -1624,23 +1624,24 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 		case err := <-closeDone:
 			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			<-closeDone
 			t.Fatal("instance.Close() hung >2s after malformed header teardown")
 		}
 	})
 
 	t.Run("stalled peer sending duplicate OPEN disconnects promptly", func(t *testing.T) {
-		instance, conn := startStalledRawPeer(t, 0, bulkCount)
+		instance, conn, logs := startStalledRawPeer(t, 0, bulkCount)
 
 		require.NoError(t, writeRawBGPMessage(conn, bgpMsgOpen, encodeRawBGPOpen(65002, 0, [4]byte{192, 0, 2, 254})))
 
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
-		buf := make([]byte, 64*1024)
-		for {
-			_, readErr := conn.Read(buf)
-			if readErr != nil {
-				assert.ErrorIs(t, readErr, io.EOF)
-				break
-			}
+		// Keep the peer socket completely unread so the TCP send buffer stays
+		// saturated while sing-box tears down the session.
+		if !assert.Eventually(t, func() bool {
+			return logs.countMatching("peer 127.0.0.1 session closed") >= 1 &&
+				logs.hasWarningMatching("Finite State Machine Error")
+		}, 3*time.Second, 20*time.Millisecond) {
+			t.Fatalf("stalled peer did not tear down on duplicate OPEN; logs=%v", logs.allMessages())
 		}
 
 		closeDone := make(chan error, 1)
@@ -1649,6 +1650,8 @@ func TestBGPService_StalledPeerTeardownAndClose(t *testing.T) {
 		case err := <-closeDone:
 			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
+			_ = conn.Close()
+			<-closeDone
 			t.Fatal("instance.Close() hung >2s after duplicate OPEN teardown")
 		}
 	})
