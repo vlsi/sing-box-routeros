@@ -3,6 +3,14 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
+if [ -n "${SING_BOX_BGP_TEST_SRS:-}" ]; then
+    case "$SING_BOX_BGP_TEST_SRS" in
+        /*) ;;
+        *) SING_BOX_BGP_TEST_SRS="$PWD/$SING_BOX_BGP_TEST_SRS" ;;
+    esac
+    export SING_BOX_BGP_TEST_SRS
+fi
+
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
 

@@ -11,6 +11,17 @@ fi
 srs_path=$1
 profile_dir=${2:-}
 
+case "$srs_path" in
+    /*) ;;
+    *) srs_path="$PWD/$srs_path" ;;
+esac
+if [ -n "$profile_dir" ]; then
+    case "$profile_dir" in
+        /*) ;;
+        *) profile_dir="$PWD/$profile_dir" ;;
+    esac
+fi
+
 work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
 
