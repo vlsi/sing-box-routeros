@@ -40,7 +40,7 @@ Configure the service under top-level `services` with `"type": "bgp"`. See [bgp/
 | `listen` | IP string | unset | Local IP address for inbound BGP connections. An IPv4 address listens on IPv4 only (`tcp4`); a specific IPv6 address listens on IPv6 only (`tcp6`); `"::"` listens dual-stack (`tcp`). When both `listen` and `listen_port` are unset, no listening socket is opened. |
 | `listen_port` | uint16 | `179` when `listen` is set | TCP port for inbound BGP connections. Setting `listen_port` without `listen` binds IPv4-only `0.0.0.0` (`tcp4`). |
 | `bind_interface` | string | inherited | Interface name for the listener and default for peer dialers (Linux, macOS, Windows). When unset, outbound dials without `local_address` inherit `route.auto_detect_interface` or `route.default_interface`, and unspecified listeners (`0.0.0.0` or `::`) inherit `route.default_interface`. Setting `bind_interface` overrides those defaults. |
-| `routing_mark` | uint32 / hex | inherited | Linux `SO_MARK` for the listener and default for peer dialers. When unset, sockets inherit `route.default_mark` or the `tun.auto_redirect` output mark. Rejected when `tun.auto_redirect` is enabled and either `routing_mark` or `route.default_mark` is also set. |
+| `routing_mark` | uint32 / hex | inherited | Linux `SO_MARK` for the listener and default for peer dialers. When unset, sockets inherit `route.default_mark` or the `tun.auto_redirect` output mark. Fails service startup and socket setup when `tun.auto_redirect` is enabled and either `routing_mark` or `route.default_mark` is also set. |
 | `peers` | array | required | Non-empty list of BGP peer definitions. Each `remote_address` must be unique within a service. |
 
 ### Announcement, attribute, safety, and timer options
@@ -48,7 +48,7 @@ Configure the service under top-level `services` with `"type": "bgp"`. See [bgp/
 Every field in this table can be set at the service level as a default and overridden independently on any peer entry:
 
 - Omitting a field on a peer inherits the service default.
-- Setting an explicit empty array (`[]`) clears an inherited list field (`rule_set`, `prefixes`, `exclude_rule_set`, `exclude_prefixes`, `next_hop`, `families`, `communities`, `large_communities`).
+- Setting an explicit empty array (`[]`) clears an inherited list field (`rule_set`, `prefixes`, `exclude_rule_set`, `exclude_prefixes`, `next_hop`, `families`, `communities`, `large_communities`). Note that upstream `sing-box format` and multi-file `-c` / `-C` config merging strip empty JSON arrays (`[]`); keep configurations that rely on peer-level `[]` overrides in a single config file and do not rewrite them with `sing-box format`.
 - Setting an explicit zero value (`0`, `"0s"`, `false`) overrides a non-zero service default.
 - Overriding `prefixes` on a peer does not clear an inherited `rule_set` (and vice versa); pass `"rule_set": []` or `"prefixes": []` to clear the other field.
 
@@ -81,12 +81,12 @@ Every field in this table can be set at the service level as a default and overr
 | `remote_port` | uint16 | `179` | Remote BGP TCP port. Rejected when `passive` is `true`. |
 | `remote_as` | uint32 | required | Expected peer ASN (`> 0`). |
 | `local_as` | uint32 | service `local_as` | Per-peer local ASN override. |
-| `local_address` | IP string | unset | Source IP for outbound dials and destination IP check for inbound connections. Must match `remote_address` IP family. Setting `local_address` disables `route.auto_detect_interface` on that peer's outbound socket. |
+| `local_address` | IP string | unset | Source IP for outbound dials and destination IP check for inbound connections. Must match `remote_address` IP family. Setting `local_address` disables `route.auto_detect_interface` and `route.default_interface` on that peer's outbound socket. |
 | `passive` | bool | `false` | When `true`, does not dial out and accepts only inbound connections. Requires `listen` or `listen_port` with a compatible IP family (`0.0.0.0` or IPv4 `listen` accepts IPv4 only; specific IPv6 accepts IPv6 only; `::` accepts both). Peer-level outbound-only options (`remote_port`, `ttl`, `bind_interface`, `routing_mark`, `connect_retry_time`, `idle_hold_time`) are rejected. |
 | `md5_password` | string | unset | Linux TCP MD5 signature (`RFC 2385`, up to 80 bytes). Rejected on non-Linux platforms. On the listener, MD5 entries are installed only for peers compatible with the listener's IP family. |
 | `ttl` | uint8 | unset | Sets `IP_TTL` or `IPV6_UNICAST_HOPS` on outbound dialed TCP sockets (for example, `1` for direct eBGP or `255` so a remote peer can enable GTSM). Does not enforce inbound RFC 5082 `IP_MINTTL` or `IPV6_MINHOPCOUNT` checks and is rejected on `passive` peers. Supported on Linux, macOS, and BSD; rejected on other platforms such as Windows. |
 | `bind_interface` | string | service `bind_interface` | Per-peer outbound interface binding. Overrides service `bind_interface` and `route` network defaults. Rejected when `passive` is `true`. |
-| `routing_mark` | uint32 / hex | service `routing_mark` | Per-peer Linux `SO_MARK`. Overrides service `routing_mark` and `route.default_mark`. Rejected when `passive` is `true` or when `tun.auto_redirect` is enabled. |
+| `routing_mark` | uint32 / hex | service `routing_mark` | Per-peer Linux `SO_MARK`. Overrides service `routing_mark` and `route.default_mark`. Rejected at config validation when `passive` is `true`; fails service startup and socket setup when `tun.auto_redirect` is enabled. |
 
 ### Protection against unexpected announcements
 
@@ -124,10 +124,10 @@ and keeps the previously announced routes intact.
 
 The implementation is structured as an upstream-ready service package under `bgp/upstream/`:
 
-- `option/bgp.go`: configuration structs (`BGPServiceOptions`, `BGPAnnouncementOptions`, `BGPPeerOptions`), compatible with `sing-box check`, `sing-box format`, and `sing-box schema`.
+- `option/bgp.go`: configuration structs (`BGPServiceOptions`, `BGPAnnouncementOptions`, `BGPPeerOptions`), compatible with `sing-box check`, `sing-box schema`, and `sing-box format` (with the upstream `badjson` caveat that `sing-box format` and multi-file `-c`/`-C` merging strip empty `[]` arrays).
 - `include/bgp.go` and `include/bgp_stub.go`: build-tag registration (`with_bgp` / `!with_bgp`), matching upstream optional services such as `with_usbip`.
 - `service/bgp/`: BGP speaker service, RFC 4271/4760/4724/6793 UPDATE wire packer, compact prefix snapshot and delta diffing, socket options (`bind_interface`, `routing_mark`, `ttl`, Linux `md5_password`, `NetworkManager` defaults), unit tests, real-peer integration tests, and isolated-process memory measurements.
-- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `option/service.go`, `go.mod`, `go.sum`) that registers the `bgp` service, preserves explicit empty arrays `[]` during `option.Service` JSON unmarshaling for `bgp`, and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261226065213-39b144e9ecd1` (branch `vlsi/fixes`, commit `39b144e9ecd1c9d5efd71a9a287d3083b6f545e8`).
+- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `option/service.go`, `go.mod`, `go.sum`) that registers the `bgp` service, preserves explicit empty arrays `[]` during `option.Service` JSON marshaling and unmarshaling for `bgp`, and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261226065213-39b144e9ecd1` (branch `vlsi/fixes`, commit `39b144e9ecd1c9d5efd71a9a287d3083b6f545e8`).
 
 ### Why `corebgp`
 
@@ -210,9 +210,9 @@ Exact `MemProfileRate = 1` heap profiles (`exact_geoip_no_bgp.heap.pprof` vs `ex
      - **Combined-policy path** (`example.json`: `rule_set` + `prefixes: ["198.18.0.0/15"]` + `exclude_prefixes: ["192.0.2.0/24"]`, built via `netipx.IPSetBuilder`): **8.98 MiB** (`9411790` bytes) temporary `TotalAlloc` per IPv4 build (**10.03 MiB** / `10519160` bytes dual-stack), which is reclaimed on GC (post-GC heap delta stays **+91.1 KiB** steady-state and **+95.0 KiB** after reload) while leaving higher transient RSS (`+6.45 MiB` startup, `+3.86 MiB` after reload vs matched reload baseline) on macOS.
    - Delta transmission itself walks the old and new sorted slices with a zero-allocation two-pointer scan into the peer's reusable `4 KiB` UPDATE buffer.
 6. **Binary size overhead (`GOOS=linux GOARCH=arm64 CGO_ENABLED=0`)**:
-   - Without `with_bgp`: `66191484` bytes (`63.13 MiB`, SHA-256 `a9c8e2131e539ff28f29a780b0dba9ad971e5c198071af3a67e37c5efdf546e9`)
+   - Without `with_bgp`: `66191484` bytes (`63.13 MiB`, SHA-256 `89a5051263c3d5459c836dbe3cae0e41f7432bf7a1ffc828c79e51d0df0c9b53`)
    - With `with_bgp`: `66388092` bytes (`63.31 MiB`, **+196608 bytes / +192 KiB / +0.30%**)
-   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `0668ddf64dc694bce7f03dbb8a86550a2a2ed3e3d18a4ab33eab44cc5d6ff66c`.
+   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `c1ab3f9631e6f21a8c4e1118defd474719a80ce6c7bc16d36a75ea519b7fc49a`.
 
 ### Measurement limitations and container verification
 
