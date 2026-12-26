@@ -9,7 +9,7 @@ The implementation is structured as an upstream-ready service package under `bgp
 - `option/bgp.go`: configuration structs (`BGPServiceOptions`, `BGPAnnouncementOptions`, `BGPPeerOptions`), compatible with `sing-box check`, `sing-box format`, and `sing-box schema`.
 - `include/bgp.go` and `include/bgp_stub.go`: build-tag registration (`with_bgp` / `!with_bgp`), matching upstream optional services such as `with_usbip`.
 - `service/bgp/`: BGP speaker service, RFC 4271/4760/4724/6793 UPDATE wire packer, compact prefix snapshot and delta diffing, socket options (`bind_interface`, `routing_mark`, `ttl`, Linux `md5_password`), unit tests, real-peer integration tests, and isolated-process memory measurements.
-- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`) that registers the `bgp` service and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac` (branch `vlsi/fixes`, commit `4dca694abaac55ce6f83f6acc06c70c3a853e90a`), which adds keepalive manager shutdown synchronization on reconnect (`jwhited/corebgp#70`) and RFC 4271 section 8.2.2 zero-hold-time timer handling.
+- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`) that registers the `bgp` service and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (branch `vlsi/fixes`, commit `f6c087e8c97043763b48fa26b7acbdc0dcd9291a`), which adds keepalive manager shutdown synchronization (`jwhited/corebgp#70`), RFC 4271 section 8.2.2 zero-hold-time handling, RFC 9687 bounded FSM TCP writes (`WithSendHoldTime`) with non-blocking keepalive writes and write-error session abort, race-free collision teardown, early-return listener cleanup, and per-server diagnostic logging (`WithLogger`).
 
 ### Why `corebgp`
 
@@ -103,7 +103,7 @@ All fields below can be set at the service level as defaults and overridden on a
 2. **4-octet ASN required**: `corebgp` requires peers to advertise the RFC 6793 4-octet AS capability in `OPEN`. Modern speakers (RouterOS v6/v7, FRR, BIRD, GoBGP, IOS-XR, Junos) enable this by default.
 3. **No Route Refresh (RFC 2918) or Graceful Restart helper**: the service does not advertise Route Refresh or Graceful Restart capabilities; reconnecting peers receive a full table sync and End-of-RIB automatically.
 4. **Build tags compared to official musl release**: the source build uses `release/DEFAULT_BUILD_TAGS_OTHERS` plus `with_bgp` with `CGO_ENABLED=0` (fully static Linux ARM64 ELF). It omits `with_naive_outbound`, which requires the Chromium `cronet-go` C toolchain.
-5. **Upstream `corebgp` fork dependency**: until the keepalive manager shutdown race fix (`jwhited/corebgp#70`) and zero-hold-time timer fix are merged and released upstream in `jwhited/corebgp`, this build pins `github.com/jwhited/corebgp` via a Go `replace` directive to `github.com/vlsi/corebgp v0.8.6-0.20261225223830-4dca694abaac` (`vlsi/fixes`). Upstreaming `service/bgp` to `SagerNet/sing-box` should target the upstream `corebgp` release containing those fixes (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
+5. **Upstream `corebgp` fork dependency**: until the fixes on `vlsi/fixes` (keepalive manager shutdown synchronization `jwhited/corebgp#70`, zero-hold-time timer handling, bounded FSM writes with `WithSendHoldTime`, race-free collision teardown, early-return listener close, and per-server `WithLogger`) are merged and released upstream in `jwhited/corebgp`, this build pins `github.com/jwhited/corebgp` via a Go `replace` directive to `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (`vlsi/fixes`). Upstreaming `service/bgp` to `SagerNet/sing-box` should target an upstream `corebgp` release containing those fixes (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
 
 ## Reproducible build and tests
 
@@ -132,12 +132,15 @@ Build the ARM64 RouterOS container image with `with_bgp` and verify it with the 
 
 ## Memory overhead measurements
 
+All byte units in this section use binary IEC units (`KiB` = 1,024 bytes, `MiB` = 1,048,576 bytes).
+
 ### Platform, dataset, and methodology
 
-- **Host platform**: Apple Silicon `darwin/arm64`, Go `go1.27.1`, `sing-box` `v1.14.11` (`dd41fd809165ededc39f55d8017713cc7a223b30`) with `corebgp v0.8.5`.
+- **Host platform**: Apple Silicon `darwin/arm64`, Go `go1.27.1`, `sing-box` `v1.14.11` (`dd41fd809165ededc39f55d8017713cc7a223b30`) with `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (`f6c087e8c97043763b48fa26b7acbdc0dcd9291a`, replacing `github.com/jwhited/corebgp`).
 - **Public dataset**: `geoip-ru.srs` from `runetfreedom/russia-v2ray-rules-dat` (SHA-256 `126a864b219e39f2e12c00f60b5b4dc0a7cbf607441d11afaf6ab60ddd572b7e`, 107,096 bytes on disk), which contains **13,315 IPv4 prefixes** (9,985 merged `netipx.IPRange`s) and **12,222 IPv6 prefixes** (9,984 merged `netipx.IPRange`s), for **25,537 prefixes** (19,969 ranges) total.
-- **Process isolation**: `TestBGPMemoryMeasurement` runs the test BGP peer in the parent process and spawns a fresh child OS process (`TestBGPMemoryChild`) for each scenario. The child process contains only `sing-box`, excludes the test peer's RIB and sockets, keeps the rule-set resident via a `route.rules` reference in every scenario (so baseline and BGP hold the exact same loaded rule-set), and samples `runtime.MemStats` before GC, after `runtime.GC()` + `debug.FreeOSMemory()`, and OS RSS (`ps -o rss=` / `getrusage.Maxrss`) before counting ranges/prefixes.
-- **Exact allocation attribution**: a separate child pass sets `runtime.MemProfileRate = 1` so `go tool pprof` reports exact live bytes per allocation site without 512 KiB sampling noise (kept separate from the RSS/Heap table below).
+- **Process isolation**: `TestBGPMemoryMeasurement` runs the test BGP peer in the parent process and spawns a fresh child OS process (`TestBGPMemoryChild`) for each scenario. The child process contains only `sing-box`, excludes the test peer's RIB and sockets, keeps the rule-set resident via a `route.rules` reference in every scenario (so baseline and BGP hold the exact same loaded rule-set), and samples `runtime.MemStats` before GC, after `runtime.GC()` + `debug.FreeOSMemory()`, and OS RSS (`ps -o rss=` / `getrusage.Maxrss`) plus `runtime.NumGoroutine()` before writing any heap profile or counting ranges/prefixes.
+- **Matched reload baseline and example policy**: reload scenarios (`*_after_update`) are compared against `geoip_no_bgp_after_update`, which performs the same `.srs` rewrite and waits for `LocalRuleSet` reload without BGP. `geoip_bgp_example_policy` and `geoip_bgp_example_policy_after_update` add `prefixes: ["198.18.0.0/15"]` and `exclude_prefixes: ["192.0.2.0/24"]` to measure the `netipx.IPSetBuilder` path used by [bgp/example.json](../bgp/example.json).
+- **Exact allocation attribution**: a separate child pass sets `runtime.MemProfileRate = 1` so `go tool pprof` reports exact live bytes per allocation site without 512 KiB sampling noise (kept separate from the RSS/Heap table below). Per-build temporary allocations are measured directly by `TestBuildPrefixSnapshot_OptionalRealSRSTempAllocations`.
 
 Reproduce locally:
 
@@ -149,41 +152,53 @@ go tool pprof -top -inuse_space -base /tmp/sb-bgp-profiles/exact_geoip_no_bgp.he
 
 ### Measured results
 
-| Scenario | Ranges | Announced routes | Pre-GC HeapAlloc | Post-GC HeapAlloc | Heap delta vs no-BGP | HeapInuse | Current RSS | RSS delta vs no-BGP | Goroutines |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline_1prefix_no_bgp` | 1 | 0 | 1.16 MiB | 1.10 MiB | — | 2.08 MiB | 27.61 MiB | — | 6 |
-| `baseline_1prefix_bgp_active_peer` | 1 | 1 IPv4 | 1.19 MiB | 1.12 MiB | **+17.7 KB** | 2.36 MiB | 28.52 MiB | +0.91 MiB | 12 |
-| `synth_1000_no_bgp` | 1,000 | 0 | 1.19 MiB | 1.16 MiB | — | 2.22 MiB | 27.75 MiB | — | 6 |
-| `synth_1000_bgp_active_peer` | 1,000 | 1,000 IPv4 | 1.24 MiB | 1.18 MiB | **+23.7 KB** | 2.38 MiB | 28.86 MiB | +1.11 MiB | 12 |
-| `synth_10000_no_bgp` | 10,000 | 0 | 1.67 MiB | 1.65 MiB | — | 2.62 MiB | 30.09 MiB | — | 6 |
-| `synth_10000_bgp_active_peer` | 10,000 | 10,000 IPv4 | 1.77 MiB | 1.72 MiB | **+75.4 KB** | 2.84 MiB | 31.45 MiB | +1.36 MiB | 12 |
-| `geoip_no_bgp` (`ru.srs`) | 19,969 | 0 | 2.24 MiB | 2.22 MiB | — | 3.17 MiB | 32.09 MiB | — | 6 |
-| `geoip_bgp_no_peer` (`ru.srs`, passive) | 19,969 | 0 (13,315 ready) | 2.34 MiB | 2.30 MiB | **+86.6 KB** | 3.29 MiB | 32.89 MiB | +0.80 MiB | 9 |
-| `geoip_bgp_active_peer` (`ru.srs`, IPv4) | 19,969 | 13,315 IPv4 | 2.42 MiB | 2.31 MiB | **+90.6 KB** | 3.37 MiB | 32.78 MiB | +0.69 MiB | 12 |
-| `geoip_bgp_dualstack_active_peer` (`ru.srs`, v4+v6) | 19,969 | 13,315 v4 + 12,222 v6 | 2.71 MiB | 2.52 MiB | **+311.5 KB** | 3.50 MiB | 33.42 MiB | +1.33 MiB | 12 |
-| `geoip_bgp_after_update` (`ru.srs`, +100/-100 IPv4) | 19,996 | 13,315 IPv4 | 3.61 MiB | 2.31 MiB | **+97.0 KB** | 3.37 MiB | 36.84 MiB | +4.75 MiB | 12 |
+Steady-state GeoIP scenarios are diffed against `geoip_no_bgp`; reload scenarios (`*_after_update`) are diffed against `geoip_no_bgp_after_update`.
+
+| Scenario | Ranges | Announced routes | Pre-GC HeapAlloc | Post-GC HeapAlloc | Heap delta vs baseline | HeapInuse | Current RSS | RSS delta vs baseline | TotalAlloc delta | Goroutines |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline_1prefix_no_bgp` | 1 | 0 | 1.14 MiB | 1.10 MiB | — | 2.30 MiB | 26.66 MiB | — | — | 6 |
+| `baseline_1prefix_bgp_active_peer` | 1 | 1 IPv4 | 1.19 MiB | 1.13 MiB | **+22.6 KiB** | 2.39 MiB | 27.84 MiB | +1.19 MiB | +0.03 MiB | 12 |
+| `synth_1000_no_bgp` | 1,000 | 0 | 1.17 MiB | 1.16 MiB | — | 2.25 MiB | 26.59 MiB | — | — | 6 |
+| `synth_1000_bgp_active_peer` | 1,000 | 1,000 IPv4 | 1.25 MiB | 1.18 MiB | **+23.6 KiB** | 2.52 MiB | 28.02 MiB | +1.42 MiB | +0.10 MiB | 12 |
+| `synth_10000_no_bgp` | 10,000 | 0 | 1.67 MiB | 1.65 MiB | — | 2.64 MiB | 28.52 MiB | — | — | 6 |
+| `synth_10000_bgp_active_peer` | 10,000 | 10,000 IPv4 | 1.79 MiB | 1.72 MiB | **+79.5 KiB** | 2.80 MiB | 30.23 MiB | +1.72 MiB | +0.81 MiB | 12 |
+| `geoip_no_bgp` (`ru.srs`) | 19,969 | 0 | 2.23 MiB | 2.22 MiB | — | 3.26 MiB | 30.53 MiB | — | — | 6 |
+| `geoip_bgp_no_peer` (`ru.srs`, passive) | 19,969 | 0 (13,315 ready) | 2.30 MiB | 2.30 MiB | **+79.6 KiB** | 3.34 MiB | 31.77 MiB | +1.23 MiB | +1.31 MiB | 9 |
+| `geoip_bgp_active_peer` (`ru.srs`, IPv4) | 19,969 | 13,315 IPv4 | 2.39 MiB | 2.32 MiB | **+96.0 KiB** | 3.41 MiB | 31.41 MiB | +0.88 MiB | +1.38 MiB | 12 |
+| `geoip_bgp_dualstack_active_peer` (`ru.srs`, v4+v6) | 19,969 | 13,315 v4 + 12,222 v6 | 2.68 MiB | 2.52 MiB | **+304.2 KiB** | 3.55 MiB | 32.88 MiB | +2.34 MiB | +2.53 MiB | 12 |
+| `geoip_bgp_example_policy` (`ru.srs`, +FakeIP/-TEST-NET) | 19,969 | 13,316 IPv4 | 2.37 MiB | 2.31 MiB | **+91.1 KiB** | 3.31 MiB | 36.98 MiB | +6.45 MiB | +9.06 MiB | 12 |
+| `geoip_no_bgp_after_update` (`ru.srs`, +100/-100 IPv4) | 19,996 | 0 | 6.29 MiB | 2.23 MiB | — | 3.25 MiB | 33.84 MiB | — | — | 6 |
+| `geoip_bgp_after_update` (`ru.srs`, +100/-100 IPv4) | 19,996 | 13,315 IPv4 | 5.69 MiB | 2.32 MiB | **+89.1 KiB** | 3.46 MiB | 35.52 MiB | +1.67 MiB | +2.67 MiB | 12 |
+| `geoip_bgp_example_policy_after_update` (`ru.srs`, +FakeIP/-TEST-NET) | 19,996 | 13,216 IPv4 | 5.44 MiB | 2.32 MiB | **+95.0 KiB** | 3.43 MiB | 37.70 MiB | +3.86 MiB | +18.02 MiB | 12 |
+
+Note: in `geoip_bgp_example_policy_after_update`, the 100 added `/24` prefixes inside `198.18.100.0/24`–`198.18.199.0/24` coalesce into the static `198.18.0.0/15` prefix while 100 original prefixes are removed (`13,316 - 100 = 13,216` announced IPv4 prefixes).
 
 ### Fixed cost vs per-route cost and dominating structures
 
-Exact `MemProfileRate = 1` heap profiles (`exact_geoip_no_bgp.heap.pprof` vs `exact_geoip_bgp_active_peer.heap.pprof`) show:
+Exact `MemProfileRate = 1` heap profiles (`exact_geoip_no_bgp.heap.pprof` vs `exact_geoip_bgp_active_peer.heap.pprof`, where `pprof` prints binary 1,024-byte `kB` = `KiB`) show:
 
-1. **Dominant structure in `sing-box` itself (unchanged by BGP)**: `github.com/sagernet/sing-box/common/srs.readIPSet` holds **1,144.13 KB** (`1.12 MiB`, `85.6%` of live heap without BGP) for the 19,969 `netipx.IPRange` entries (`48` bytes each plus slice overhead).
-2. **Does the BGP library duplicate prefixes?** **No.** `github.com/jwhited/corebgp` holds **~6.8 KB total** across `Server`, `peer`, and `fsm` structs (`corebgp.newPeer` 1.26 KB, `corebgp.(*fsm).run` 2.80 KB, `corebgp.(*Server).Serve` 1.09 KB, `corebgp.(*fsm).established` 0.88 KB, `corebgp.(*peer).run` 0.77 KB), with **0 bytes per prefix**.
+1. **Dominant structure in `sing-box` itself (unchanged by BGP)**: `github.com/sagernet/sing-box/common/srs.readIPSet` holds **1,144.13 KiB** (`1.12 MiB`, `86.6%` of profiled live heap without BGP) for the 19,969 `netipx.IPRange` entries (`48` bytes each plus slice overhead).
+2. **Does the BGP library duplicate prefixes?** **No.** `github.com/jwhited/corebgp` (replaced by `vlsi/corebgp`) holds **~8.4 KiB total** across `Server`, `peer`, `fsm`, and session timers (`corebgp.(*peer).run` 1.09 KiB flat / 1.31 KiB cum, `corebgp.newPeer` 1.05 KiB flat / 1.29 KiB cum, `corebgp.newFSM` 0.53 KiB flat / 0.77 KiB cum, `corebgp.(*Server).Serve` 0.45 KiB flat / 1.23 KiB cum, `corebgp.(*fsm).established` 0.33 KiB flat / 0.98 KiB cum, plus timers and reader state), with **0 bytes per prefix**.
 3. **Fixed BGP overhead (independent of route count)**:
-   - Go heap: **~17.7 KB** (`+131` objects) per active peer, including a single reusable `4.00 KB` UPDATE wire packing buffer in `peerController.runSession` and `~6.8 KB` for `corebgp`.
-   - Goroutines / stacks: **+6 goroutines** (`+32–64 KB` stack) for an active peer (`+3` when no peer is connected).
-   - RSS: **~0.7–1.0 MiB** (OS page granularity, goroutine stacks, and TCP/runtime overhead).
-4. **Route-dependent BGP overhead**:
-   - `service/bgp.buildPrefixSnapshot` holds **72.05 KB** for 13,315 IPv4 prefixes (`13,315 × 5` bytes = `66,575` bytes in a single pointer-free `[]ipv4Prefix` slice rounded to a 72 KiB Go span; **~5.5 B/prefix**).
-   - Dual-stack adds `12,222 × 17` bytes (`~208 KB`) in a pointer-free `[]ipv6Prefix` slice (**~18 B/IPv6 prefix**).
+   - Go heap: **~22.6 KiB** (`+137` objects) per active peer, including a single reusable `4.22 KiB` UPDATE wire packing buffer in `peerController.runSession` and `~8.4 KiB` for `corebgp`.
+   - Goroutines / stacks: **+6 goroutines** (`+32–64 KiB` stack) for an active peer (`+3` when no peer is connected).
+   - RSS: **~0.9–1.4 MiB** for the fast path (OS page granularity, goroutine stacks, and TCP/runtime overhead).
+4. **Route-dependent retained BGP overhead**:
+   - `service/bgp.buildPrefixSnapshot` holds **72.05 KiB** for 13,315 IPv4 prefixes (`13,315 × 5` bytes = `66,575` bytes in a single pointer-free `[]ipv4Prefix` slice rounded to a 72 KiB Go span; **~5.5 B/prefix**).
+   - Dual-stack adds `12,222 × 17` bytes (`~202.9 KiB` exact payload, `+208.2 KiB` post-GC heap delta above IPv4-only) in a pointer-free `[]ipv6Prefix` slice (**~17.4 B/IPv6 prefix**).
    - Both slices contain no pointers, so Go's GC marks them `noscan` and skips scanning them. Multiple peers sharing the same prefix source share one snapshot pointer.
-5. **Transient update cost**: during a live `.srs` reload, pre-GC `HeapAlloc` rises by **+1.25 MiB** (`2.42 MiB -> 3.61 MiB`), dominated by `LocalRuleSet.reloadFile()` decoding the new `1.14 MiB` `netipx.IPSet` before atomically replacing the old one; `service/bgp` adds only ~72 KB for the replacement `prefixSnapshot` and streams the delta via a zero-allocation two-pointer scan. After GC, `HeapAlloc` returns to **2.31 MiB** (within 6.4 KB of pre-update steady state).
+5. **Temporary build and reload allocations**:
+   - Retained steady-state heap after a live reload matches pre-update steady state (`+89.1 KiB` on the fast path and `+95.0 KiB` on the example policy path vs `geoip_no_bgp_after_update`).
+   - Transient per-build allocations measured directly by `TestBuildPrefixSnapshot_OptionalRealSRSTempAllocations` on `ru.srs` depend on whether the fast path or `netipx.IPSetBuilder` path runs:
+     - **Fast path** (single IP-only `rule_set`, no static `prefixes` or exclusions): **1.30 MiB** (`1,358,390` bytes) temporary `TotalAlloc` per IPv4 build (**2.35 MiB** / `2,466,878` bytes dual-stack), coming from `netipx.IPRange.AppendPrefixes` expanding ranges into `netip.Prefix` chunks before packing into the `65.0 KiB` (`267.9 KiB` dual-stack) retained slice. Across startup + one reload (`geoip_bgp_after_update`), process `TotalAlloc` increases by **+2.67 MiB** over `geoip_no_bgp_after_update`.
+     - **Combined-policy path** (`example.json`: `rule_set` + `prefixes: ["198.18.0.0/15"]` + `exclude_prefixes: ["192.0.2.0/24"]`, built via `netipx.IPSetBuilder`): **8.98 MiB** (`9,411,790` bytes) temporary `TotalAlloc` per IPv4 build (**10.03 MiB** / `10,519,160` bytes dual-stack), which is reclaimed on GC (post-GC heap delta stays **+91.1 KiB** steady-state and **+95.0 KiB** after reload) while leaving higher transient RSS (`+6.45 MiB` startup, `+3.86 MiB` after reload vs matched reload baseline) on macOS.
+   - Delta transmission itself walks the old and new sorted slices with a zero-allocation two-pointer scan into the peer's reusable `4 KiB` UPDATE buffer.
 6. **Binary size overhead (`GOOS=linux GOARCH=arm64 CGO_ENABLED=0`)**:
-   - Without `with_bgp`: `66,191,484` bytes (`63.13 MiB`)
-   - With `with_bgp`: `66,322,556` bytes (`63.25 MiB`, **+131,072 bytes / +128 KiB / +0.20%**)
-   - Three consecutive builds (two via `go mod download` and one via `COREBGP_SRC`) produced identical SHA-256 `87d7d8cdf128dec85f0d4795c17e9544bfd86a2db0d9690e26bb23089f78345a`.
+   - Without `with_bgp`: `66,191,484` bytes (`63.13 MiB`, SHA-256 `40e67fd067a4a67dc7edc55cd340f70a9514494baea2f14f9ebd95170ed4e08e`)
+   - With `with_bgp`: `66,388,092` bytes (`63.31 MiB`, **+196,608 bytes / +192 KiB / +0.30%**)
+   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `5b1a40d3b2e260d7947bde5dc44564b6edf50b7e79808d04e0c5ae8a28b2e6e9`.
 
 ### Measurement limitations
 
-- Measurements were collected on `darwin/arm64` inside a Go test binary (`bgp.test`), so absolute baseline RSS (~28–33 MiB) reflects the macOS test binary and macOS `MADV_FREE` page retention (which keeps freed Go pages counted in RSS after an update spike until OS memory pressure, as seen in `geoip_bgp_after_update`'s 36.84 MiB RSS vs 2.31 MiB post-GC `HeapAlloc`). On Linux ARM64 (RB5009 / Alpine musl) with `sing-box` alone and `MADV_DONTNEED`, absolute baseline RSS will differ, while Go heap deltas (`~18 KB` fixed + `~5.5 B/IPv4` + `~18 B/IPv6`) are architecture-independent on 64-bit platforms.
+- Measurements were collected on `darwin/arm64` inside a Go test binary (`bgp.test`), so absolute baseline RSS (~27–34 MiB) reflects the macOS test binary and macOS `MADV_FREE` page retention (which keeps freed Go pages counted in RSS after a reload or `IPSetBuilder` allocation spike until OS memory pressure). On Linux ARM64 (RB5009 / Alpine musl) with `sing-box` alone and `MADV_DONTNEED`, absolute baseline RSS and post-spike RSS retention will differ, while Go heap deltas (`~23 KiB` fixed + `~5.5 B/IPv4` + `~17.4 B/IPv6`) and per-build temporary `TotalAlloc` are architecture-independent on 64-bit platforms.
 - Docker was not running on the measurement host, so `Dockerfile.bgp` was verified through `bgp/build-binary.sh` (`GOOS=linux GOARCH=arm64 CGO_ENABLED=0`) rather than `docker build` / `tests/gateway.sh`.

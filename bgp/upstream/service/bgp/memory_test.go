@@ -15,11 +15,13 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
@@ -95,6 +97,13 @@ func collectMemorySample(scenario string, profilePath string) memorySample {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 
+	// Capture RSS and goroutine metrics BEFORE pprof.WriteHeapProfile (which
+	// allocates a gzip.Writer) and sample PeakRSS before CurrentRSS (which
+	// spawns ps on macOS).
+	peakRSS := peakRSSBytes()
+	currentRSS := currentRSSBytes()
+	goroutines := runtime.NumGoroutine()
+
 	if profilePath != "" {
 		if f, err := os.Create(profilePath); err == nil {
 			_ = pprof.WriteHeapProfile(f)
@@ -111,9 +120,9 @@ func collectMemorySample(scenario string, profilePath string) memorySample {
 		StackInuse:     ms.StackInuse,
 		Sys:            ms.Sys,
 		TotalAlloc:     ms.TotalAlloc,
-		CurrentRSS:     currentRSSBytes(),
-		PeakRSS:        peakRSSBytes(),
-		Goroutines:     runtime.NumGoroutine(),
+		CurrentRSS:     currentRSS,
+		PeakRSS:        peakRSS,
+		Goroutines:     goroutines,
 		HeapProfile:    profilePath,
 	}
 }
@@ -152,6 +161,8 @@ func TestBGPMemoryChild(t *testing.T) {
 	withBGP := os.Getenv("SB_MEM_WITH_BGP") == "1"
 	passiveNoPeer := os.Getenv("SB_MEM_PASSIVE_NO_PEER") == "1"
 	dualStack := os.Getenv("SB_MEM_DUAL_STACK") == "1"
+	examplePolicy := os.Getenv("SB_MEM_EXAMPLE_POLICY") == "1"
+	waitReload := os.Getenv("SB_MEM_WAIT_RELOAD") == "1"
 
 	opts := option.Options{
 		Log: &option.LogOptions{Disabled: true},
@@ -205,6 +216,14 @@ func TestBGPMemoryChild(t *testing.T) {
 				netip.MustParseAddr("2001:db8::1"),
 			}
 		}
+		if examplePolicy {
+			bgpOpts.Prefixes = badoption.Listable[netip.Prefix]{
+				netip.MustParsePrefix("198.18.0.0/15"),
+			}
+			bgpOpts.ExcludePrefixes = badoption.Listable[netip.Prefix]{
+				netip.MustParsePrefix("192.0.2.0/24"),
+			}
+		}
 		if passiveNoPeer {
 			listenPort := reserveTCPPort(t)
 			bgpOpts.Listen = addrPtr("127.0.0.1")
@@ -244,6 +263,18 @@ func TestBGPMemoryChild(t *testing.T) {
 	require.NoError(t, instance.Start())
 	defer instance.Close()
 
+	var reloadedCh chan struct{}
+	if waitReload {
+		reloadedCh = make(chan struct{})
+		rs, ok := instance.Router().RuleSet("geoip")
+		require.True(t, ok)
+		var once sync.Once
+		elem := rs.RegisterCallback(func(_ adapter.RuleSet) {
+			once.Do(func() { close(reloadedCh) })
+		})
+		defer rs.UnregisterCallback(elem)
+	}
+
 	if readyFile != "" {
 		require.NoError(t, os.WriteFile(readyFile, []byte("ready"), 0o600))
 	}
@@ -254,6 +285,13 @@ func TestBGPMemoryChild(t *testing.T) {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	if reloadedCh != nil {
+		select {
+		case <-reloadedCh:
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for rule-set reload in child process")
 		}
 	}
 
@@ -286,6 +324,8 @@ type childRunConfig struct {
 	withBGP       bool
 	passiveNoPeer bool
 	dualStack     bool
+	examplePolicy bool
+	waitReload    bool
 	exactPprof    bool
 	peerPort      uint16
 	onReady       func()
@@ -297,6 +337,7 @@ func runMemoryChild(t *testing.T, cfg childRunConfig) memorySample {
 	resultPath := filepath.Join(tmpDir, "result.json")
 	readyFile := filepath.Join(tmpDir, "ready")
 	continueFile := filepath.Join(tmpDir, "continue")
+	logPath := filepath.Join(tmpDir, "child.log")
 	profilePath := ""
 	if cfg.profileDir != "" {
 		profilePath = filepath.Join(cfg.profileDir, cfg.mode+".heap.pprof")
@@ -320,6 +361,12 @@ func runMemoryChild(t *testing.T, cfg childRunConfig) memorySample {
 	if cfg.dualStack {
 		env = append(env, "SB_MEM_DUAL_STACK=1")
 	}
+	if cfg.examplePolicy {
+		env = append(env, "SB_MEM_EXAMPLE_POLICY=1")
+	}
+	if cfg.waitReload {
+		env = append(env, "SB_MEM_WAIT_RELOAD=1")
+	}
 	if cfg.exactPprof {
 		env = append(env, "SB_MEM_EXACT_PPROF=1")
 	}
@@ -328,27 +375,61 @@ func runMemoryChild(t *testing.T, cfg childRunConfig) memorySample {
 	}
 	cmd.Env = env
 
-	var outBuf strings.Builder
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	logFile, err := os.Create(logPath)
+	require.NoError(t, err)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	require.NoError(t, cmd.Start())
 
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(readyFile)
-		return err == nil
-	}, 20*time.Second, 20*time.Millisecond, "child %s did not start: %s", cfg.mode, outBuf.String())
+	waited := false
+	t.Cleanup(func() {
+		if !waited && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		_ = logFile.Close()
+	})
+
+	readChildLog := func() string {
+		data, readErr := os.ReadFile(logPath)
+		if readErr != nil {
+			return fmt.Sprintf("<read child log: %v>", readErr)
+		}
+		return string(data)
+	}
+
+	if !requireEventually(func() bool {
+		_, statErr := os.Stat(readyFile)
+		return statErr == nil
+	}, 20*time.Second, 20*time.Millisecond) {
+		require.Failf(t, "child did not start", "child %s did not start:\n%s", cfg.mode, readChildLog())
+	}
 
 	if cfg.onReady != nil {
 		cfg.onReady()
 	}
 	require.NoError(t, os.WriteFile(continueFile, []byte("go"), 0o600))
-	require.NoError(t, cmd.Wait(), "child %s failed:\n%s", cfg.mode, outBuf.String())
+	waitErr := cmd.Wait()
+	waited = true
+	_ = logFile.Close()
+	require.NoError(t, waitErr, "child %s failed:\n%s", cfg.mode, readChildLog())
 
 	raw, err := os.ReadFile(resultPath)
 	require.NoError(t, err)
 	var sample memorySample
 	require.NoError(t, json.Unmarshal(raw, &sample))
 	return sample
+}
+
+func requireEventually(cond func() bool, waitFor, tick time.Duration) bool {
+	deadline := time.Now().Add(waitFor)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(tick)
+	}
+	return cond()
 }
 
 // TestBGPMemoryMeasurement measures steady-state RSS, peak RSS, and post-GC
@@ -520,6 +601,36 @@ func TestBGPMemoryMeasurement(t *testing.T) {
 		}))
 		peer.close()
 	}
+	// 3b. Documented example.json path (rule_set + prefixes 198.18.0.0/15 +
+	// exclude_prefixes 192.0.2.0/24 via netipx.IPSetBuilder), steady-state and
+	// after live reload, alongside matched no-BGP reload baseline.
+	{
+		peer := startPassiveLocalPeer(t, "192.0.2.254", 65002, 65001, 0, true, false)
+		samples = append(samples, runMemoryChild(t, childRunConfig{
+			mode: "geoip_bgp_example_policy", srsPath: srsPath, profileDir: profileDir,
+			withBGP: true, examplePolicy: true, peerPort: peer.port,
+			onReady: func() {
+				require.Eventually(t, func() bool {
+					peer.plugin.mu.Lock()
+					defer peer.plugin.mu.Unlock()
+					_, hasFakeIP := peer.plugin.ipv4RIB[netip.MustParsePrefix("198.18.0.0/15")]
+					return peer.plugin.ipv4EoRCount >= 1 && hasFakeIP
+				}, 15*time.Second, 20*time.Millisecond)
+			},
+		}))
+		peer.close()
+	}
+	{
+		geoNoBGPCopy := filepath.Join(workDir, "geoip-nobgp-copy.srs")
+		require.NoError(t, os.WriteFile(geoNoBGPCopy, origBytes, 0o600))
+		samples = append(samples, runMemoryChild(t, childRunConfig{
+			mode: "geoip_no_bgp_after_update", srsPath: geoNoBGPCopy, profileDir: profileDir,
+			waitReload: true,
+			onReady: func() {
+				writeSRSRuleSet(t, geoNoBGPCopy, updatedAll...)
+			},
+		}))
+	}
 	{
 		peer := startPassiveLocalPeer(t, "192.0.2.254", 65002, 65001, 0, true, false)
 		samples = append(samples, runMemoryChild(t, childRunConfig{
@@ -539,6 +650,33 @@ func TestBGPMemoryMeasurement(t *testing.T) {
 					_, hasNew := peer.plugin.ipv4RIB[netip.MustParsePrefix("198.18.198.0/24")]
 					_, hasOld := peer.plugin.ipv4RIB[netip.MustParsePrefix(origV4[0])]
 					return hasNew && !hasOld
+				}, 15*time.Second, 20*time.Millisecond)
+			},
+		}))
+		peer.close()
+	}
+	{
+		geoExampleCopy := filepath.Join(workDir, "geoip-example-copy.srs")
+		require.NoError(t, os.WriteFile(geoExampleCopy, origBytes, 0o600))
+		peer := startPassiveLocalPeer(t, "192.0.2.254", 65002, 65001, 0, true, false)
+		samples = append(samples, runMemoryChild(t, childRunConfig{
+			mode: "geoip_bgp_example_policy_after_update", srsPath: geoExampleCopy, profileDir: profileDir,
+			withBGP: true, examplePolicy: true, peerPort: peer.port,
+			onReady: func() {
+				require.Eventually(t, func() bool {
+					peer.plugin.mu.Lock()
+					defer peer.plugin.mu.Unlock()
+					_, hasFakeIP := peer.plugin.ipv4RIB[netip.MustParsePrefix("198.18.0.0/15")]
+					return peer.plugin.ipv4EoRCount >= 1 && hasFakeIP
+				}, 15*time.Second, 20*time.Millisecond)
+
+				writeSRSRuleSet(t, geoExampleCopy, updatedAll...)
+				require.Eventually(t, func() bool {
+					peer.plugin.mu.Lock()
+					defer peer.plugin.mu.Unlock()
+					_, hasOld := peer.plugin.ipv4RIB[netip.MustParsePrefix(origV4[0])]
+					_, hasFakeIP := peer.plugin.ipv4RIB[netip.MustParsePrefix("198.18.0.0/15")]
+					return !hasOld && hasFakeIP
 				}, 15*time.Second, 20*time.Millisecond)
 			},
 		}))

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/control"
@@ -23,6 +25,7 @@ import (
 	"github.com/jwhited/corebgp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 )
 
@@ -636,4 +639,57 @@ func TestResolvePeerOptions_DocumentedDefaultsAndStartErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "missing router")
 	})
+}
+
+func TestBuildPrefixSnapshot_OptionalRealSRSTempAllocations(t *testing.T) {
+	srsPath := os.Getenv("SING_BOX_BGP_MEM_SRS")
+	if srsPath == "" {
+		t.Skip("set SING_BOX_BGP_MEM_SRS to a local .srs file to measure snapshot build allocations")
+	}
+
+	f, err := os.Open(srsPath)
+	require.NoError(t, err)
+	compat, err := srs.Read(f, false)
+	require.NoError(t, f.Close())
+	require.NoError(t, err)
+	plain, err := compat.Upgrade()
+	require.NoError(t, err)
+
+	var includeSets []*netipx.IPSet
+	for _, r := range plain.Rules {
+		if r.DefaultOptions.IPSet != nil {
+			includeSets = append(includeSets, r.DefaultOptions.IPSet)
+		}
+	}
+	require.NotEmpty(t, includeSets)
+
+	measure := func(name string, includeStatic, excludeStatic []netip.Prefix, ipv6 bool) {
+		policy := defaultTestPolicy()
+		policy.ipv6Enabled = ipv6
+		// Warm up once, then measure TotalAlloc delta across 5 runs.
+		snap, buildErr := buildPrefixSnapshot(includeSets, includeStatic, nil, excludeStatic, policy)
+		require.NoError(t, buildErr)
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		const runs = 5
+		for i := 0; i < runs; i++ {
+			snap, buildErr = buildPrefixSnapshot(includeSets, includeStatic, nil, excludeStatic, policy)
+			require.NoError(t, buildErr)
+		}
+		runtime.ReadMemStats(&after)
+		allocPerBuild := (after.TotalAlloc - before.TotalAlloc) / runs
+		retainedBytes := len(snap.ipv4)*5 + len(snap.ipv6)*17
+		t.Logf("BUILD_ALLOC scenario=%s ipv4=%d ipv6=%d alloc_bytes_per_build=%d retained_slice_bytes=%d",
+			name, len(snap.ipv4), len(snap.ipv6), allocPerBuild, retainedBytes)
+	}
+
+	exampleInc := []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	exampleExc := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+
+	measure("fast_path_ipv4", nil, nil, false)
+	measure("fast_path_dualstack", nil, nil, true)
+	measure("example_policy_ipv4", exampleInc, exampleExc, false)
+	measure("example_policy_dualstack", exampleInc, exampleExc, true)
 }
