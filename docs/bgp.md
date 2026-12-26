@@ -9,7 +9,7 @@ The implementation is structured as an upstream-ready service package under `bgp
 - `option/bgp.go`: configuration structs (`BGPServiceOptions`, `BGPAnnouncementOptions`, `BGPPeerOptions`), compatible with `sing-box check`, `sing-box format`, and `sing-box schema`.
 - `include/bgp.go` and `include/bgp_stub.go`: build-tag registration (`with_bgp` / `!with_bgp`), matching upstream optional services such as `with_usbip`.
 - `service/bgp/`: BGP speaker service, RFC 4271/4760/4724/6793 UPDATE wire packer, compact prefix snapshot and delta diffing, socket options (`bind_interface`, `routing_mark`, `ttl`, Linux `md5_password`), unit tests, real-peer integration tests, and isolated-process memory measurements.
-- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`) that registers the `bgp` service and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (branch `vlsi/fixes`, commit `f6c087e8c97043763b48fa26b7acbdc0dcd9291a`), which adds keepalive manager shutdown synchronization (`jwhited/corebgp#70`), RFC 4271 section 8.2.2 zero-hold-time handling, RFC 9687 bounded FSM TCP writes (`WithSendHoldTime`) with non-blocking keepalive writes and write-error session abort, race-free collision teardown, early-return listener cleanup, and per-server diagnostic logging (`WithLogger`).
+- `bgp/upstream/patch/sing-box-v1.14.11.patch`: minimal diff against `SagerNet/sing-box` `v1.14.11` (`constant/proxy.go`, `include/registry.go`, `go.mod`, `go.sum`) that registers the `bgp` service and replaces `github.com/jwhited/corebgp` with `github.com/vlsi/corebgp v0.8.6-0.20261226002543-5d1fada6e974` (branch `vlsi/fixes`, commit `5d1fada6e9748a9fce27b760d11f889066a0c8e7`), which adds keepalive manager shutdown synchronization (`jwhited/corebgp#70`), RFC 4271 section 8.2.2 zero-hold-time handling, RFC 9687 bounded FSM TCP writes (`WithSendHoldTime`) with non-blocking keepalive writes, session-bound write-error abort, race-free collision teardown, early-return listener cleanup, and per-server diagnostic logging (`WithLogger`).
 
 ### Why `corebgp`
 
@@ -103,7 +103,7 @@ All fields below can be set at the service level as defaults and overridden on a
 2. **4-octet ASN required**: `corebgp` requires peers to advertise the RFC 6793 4-octet AS capability in `OPEN`. Modern speakers (RouterOS v6/v7, FRR, BIRD, GoBGP, IOS-XR, Junos) enable this by default.
 3. **No Route Refresh (RFC 2918) or Graceful Restart helper**: the service does not advertise Route Refresh or Graceful Restart capabilities; reconnecting peers receive a full table sync and End-of-RIB automatically.
 4. **Build tags compared to official musl release**: the source build uses `release/DEFAULT_BUILD_TAGS_OTHERS` plus `with_bgp` with `CGO_ENABLED=0` (fully static Linux ARM64 ELF). It omits `with_naive_outbound`, which requires the Chromium `cronet-go` C toolchain.
-5. **Upstream `corebgp` fork dependency**: until the fixes on `vlsi/fixes` (keepalive manager shutdown synchronization `jwhited/corebgp#70`, zero-hold-time timer handling, bounded FSM writes with `WithSendHoldTime`, race-free collision teardown, early-return listener close, and per-server `WithLogger`) are merged and released upstream in `jwhited/corebgp`, this build pins `github.com/jwhited/corebgp` via a Go `replace` directive to `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (`vlsi/fixes`). Upstreaming `service/bgp` to `SagerNet/sing-box` should target an upstream `corebgp` release containing those fixes (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
+5. **Upstream `corebgp` fork dependency**: until the fixes on `vlsi/fixes` (keepalive manager shutdown synchronization `jwhited/corebgp#70`, zero-hold-time timer handling, bounded FSM writes with `WithSendHoldTime`, race-free collision teardown, early-return listener close, and per-server `WithLogger`) are merged and released upstream in `jwhited/corebgp`, this build pins `github.com/jwhited/corebgp` via a Go `replace` directive to `github.com/vlsi/corebgp v0.8.6-0.20261226002543-5d1fada6e974` (`vlsi/fixes`). Upstreaming `service/bgp` to `SagerNet/sing-box` should target an upstream `corebgp` release containing those fixes (because `go.mod` `replace` directives are not usable in upstream `sing-box` for `go install`).
 
 ## Reproducible build and tests
 
@@ -136,7 +136,7 @@ All byte units in this section use binary IEC units (`KiB` = 1,024 bytes, `MiB` 
 
 ### Platform, dataset, and methodology
 
-- **Host platform**: Apple Silicon `darwin/arm64`, Go `go1.27.1`, `sing-box` `v1.14.11` (`dd41fd809165ededc39f55d8017713cc7a223b30`) with `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (`f6c087e8c97043763b48fa26b7acbdc0dcd9291a`, replacing `github.com/jwhited/corebgp`).
+- **Host platform**: Apple Silicon `darwin/arm64`, Go `go1.27.1`, `sing-box` `v1.14.11` (`dd41fd809165ededc39f55d8017713cc7a223b30`) with `github.com/vlsi/corebgp v0.8.6-0.20261225235544-f6c087e8c970` (subsequent `5d1fada6e974` adds only a write-token guard with no heap structure changes).
 - **Public dataset**: `geoip-ru.srs` from `runetfreedom/russia-v2ray-rules-dat` (SHA-256 `126a864b219e39f2e12c00f60b5b4dc0a7cbf607441d11afaf6ab60ddd572b7e`, 107,096 bytes on disk), which contains **13,315 IPv4 prefixes** (9,985 merged `netipx.IPRange`s) and **12,222 IPv6 prefixes** (9,984 merged `netipx.IPRange`s), for **25,537 prefixes** (19,969 ranges) total.
 - **Process isolation**: `TestBGPMemoryMeasurement` runs the test BGP peer in the parent process and spawns a fresh child OS process (`TestBGPMemoryChild`) for each scenario. The child process contains only `sing-box`, excludes the test peer's RIB and sockets, keeps the rule-set resident via a `route.rules` reference in every scenario (so baseline and BGP hold the exact same loaded rule-set), and samples `runtime.MemStats` before GC, after `runtime.GC()` + `debug.FreeOSMemory()`, and OS RSS (`ps -o rss=` / `getrusage.Maxrss`) plus `runtime.NumGoroutine()` before writing any heap profile or counting ranges/prefixes.
 - **Matched reload baseline and example policy**: reload scenarios (`*_after_update`) are compared against `geoip_no_bgp_after_update`, which performs the same `.srs` rewrite and waits for `LocalRuleSet` reload without BGP. `geoip_bgp_example_policy` and `geoip_bgp_example_policy_after_update` add `prefixes: ["198.18.0.0/15"]` and `exclude_prefixes: ["192.0.2.0/24"]` to measure the `netipx.IPSetBuilder` path used by [bgp/example.json](../bgp/example.json).
@@ -171,7 +171,7 @@ Steady-state GeoIP scenarios are diffed against `geoip_no_bgp`; reload scenarios
 | `geoip_bgp_after_update` (`ru.srs`, +100/-100 IPv4) | 19,996 | 13,315 IPv4 | 5.69 MiB | 2.32 MiB | **+89.1 KiB** | 3.46 MiB | 35.52 MiB | +1.67 MiB | +2.67 MiB | 12 |
 | `geoip_bgp_example_policy_after_update` (`ru.srs`, +FakeIP/-TEST-NET) | 19,996 | 13,216 IPv4 | 5.44 MiB | 2.32 MiB | **+95.0 KiB** | 3.43 MiB | 37.70 MiB | +3.86 MiB | +18.02 MiB | 12 |
 
-Note: in `geoip_bgp_example_policy_after_update`, the 100 added `/24` prefixes inside `198.18.100.0/24`–`198.18.199.0/24` coalesce into the static `198.18.0.0/15` prefix while 100 original prefixes are removed (`13,316 - 100 = 13,216` announced IPv4 prefixes).
+Note: in `geoip_bgp_example_policy_after_update`, the 100 added `/24` prefixes inside `198.18.0.0/24`–`198.18.198.0/24` (even third octets) coalesce into the static `198.18.0.0/15` prefix while 100 original prefixes are removed (`13,316 - 100 = 13,216` announced IPv4 prefixes).
 
 ### Fixed cost vs per-route cost and dominating structures
 
@@ -196,7 +196,7 @@ Exact `MemProfileRate = 1` heap profiles (`exact_geoip_no_bgp.heap.pprof` vs `ex
 6. **Binary size overhead (`GOOS=linux GOARCH=arm64 CGO_ENABLED=0`)**:
    - Without `with_bgp`: `66,191,484` bytes (`63.13 MiB`, SHA-256 `40e67fd067a4a67dc7edc55cd340f70a9514494baea2f14f9ebd95170ed4e08e`)
    - With `with_bgp`: `66,388,092` bytes (`63.31 MiB`, **+196,608 bytes / +192 KiB / +0.30%**)
-   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `5b1a40d3b2e260d7947bde5dc44564b6edf50b7e79808d04e0c5ae8a28b2e6e9`.
+   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `b79270dc270ac09fb50e5f929206b70739d32a4a980ca494baed666e2bebee43`.
 
 ### Measurement limitations
 
