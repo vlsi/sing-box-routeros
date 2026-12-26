@@ -54,8 +54,7 @@ type announcementGroup struct {
 	excludeRuleSets []adapter.RuleSet
 	peers           []*peerController
 
-	mu      sync.Mutex
-	current *prefixSnapshot
+	mu sync.Mutex
 }
 
 type Service struct {
@@ -239,9 +238,6 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if err != nil {
 				return E.Cause(err, "build initial prefixes for ", formatGroupPeers(group.peers))
 			}
-			group.mu.Lock()
-			group.current = snapshot
-			group.mu.Unlock()
 			for _, peer := range group.peers {
 				peer.setSnapshot(snapshot)
 			}
@@ -423,7 +419,6 @@ func (s *Service) onRuleSetUpdated(tag string) {
 			s.logger.Error("rejecting BGP update for ", formatGroupPeers(group.peers), " after rule-set ", tag, " reload (keeping previous routes): ", err)
 			continue
 		}
-		group.current = snapshot
 		for _, peer := range group.peers {
 			peer.setSnapshot(snapshot)
 		}
@@ -608,7 +603,7 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 		if isValidIPv6NextHop(localAddr) {
 			ipv6NextHop = localAddr
 		} else {
-			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("IPv6 family requires a global IPv6 `next_hop` or global IPv6 `local_address`")
+			return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("IPv6 family requires a non-link-local unicast IPv6 `next_hop` or `local_address` without a zone")
 		}
 	}
 
@@ -798,7 +793,7 @@ func parseNextHops(addrs []netip.Addr) (ipv4, ipv6 netip.Addr, err error) {
 			ipv4 = addr
 		} else {
 			if !isValidIPv6NextHop(addr) {
-				return netip.Addr{}, netip.Addr{}, E.New("IPv6 next_hop must be a global unicast address without a zone: ", raw)
+				return netip.Addr{}, netip.Addr{}, E.New("IPv6 next_hop must be a non-link-local unicast address without a zone: ", raw)
 			}
 			if ipv6.IsValid() {
 				return netip.Addr{}, netip.Addr{}, E.New("at most one IPv6 next_hop is allowed")

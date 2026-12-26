@@ -10,6 +10,7 @@ fi
 
 srs_path=$1
 profile_dir=${2:-}
+mem_out=${SING_BOX_BGP_MEM_OUT:-}
 
 case "$srs_path" in
     /*) ;;
@@ -19,6 +20,12 @@ if [ -n "$profile_dir" ]; then
     case "$profile_dir" in
         /*) ;;
         *) profile_dir="$PWD/$profile_dir" ;;
+    esac
+fi
+if [ -n "$mem_out" ]; then
+    case "$mem_out" in
+        /*) ;;
+        *) mem_out="$PWD/$mem_out" ;;
     esac
 fi
 
@@ -31,5 +38,6 @@ trap 'rm -rf "$work_dir"' EXIT
     cd "$work_dir/sing-box"
     SING_BOX_BGP_MEM_SRS="$srs_path" \
     SING_BOX_BGP_MEM_PROFILE_DIR="$profile_dir" \
+    SING_BOX_BGP_MEM_OUT="$mem_out" \
         go test -v -count=1 -tags with_bgp -run '^TestBGPMemoryMeasurement$' ./service/bgp/...
 )

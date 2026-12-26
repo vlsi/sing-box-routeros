@@ -1942,26 +1942,32 @@ func TestBGPService_IPv6NextHopRejectsLinkLocalAndZone(t *testing.T) {
 		name         string
 		localAddress *badoption.Addr
 		nextHop      badoption.Listable[netip.Addr]
+		wantErr      string
 	}{
 		{
 			name:    "explicit link-local next_hop",
 			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("fe80::1")},
+			wantErr: "non-link-local unicast address without a zone",
 		},
 		{
 			name:    "explicit zoned link-local next_hop",
 			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("fe80::1%eth0")},
+			wantErr: "non-link-local unicast address without a zone",
 		},
 		{
 			name:    "explicit zoned global next_hop",
 			nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1%eth0")},
+			wantErr: "non-link-local unicast address without a zone",
 		},
 		{
 			name:         "link-local local_address fallback without explicit next_hop",
 			localAddress: addrPtr("fe80::1"),
+			wantErr:      "non-link-local unicast IPv6 `next_hop` or `local_address` without a zone",
 		},
 		{
 			name:         "zoned link-local local_address fallback without explicit next_hop",
 			localAddress: addrPtr("fe80::1%lo0"),
+			wantErr:      "non-link-local unicast IPv6 `next_hop` or `local_address` without a zone",
 		},
 	}
 
@@ -1995,9 +2001,59 @@ func TestBGPService_IPv6NextHopRejectsLinkLocalAndZone(t *testing.T) {
 					},
 				},
 			})
-			assert.Error(t, err)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+
+	t.Run("accepts loopback IPv6 next_hop and local_address fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			nextHop      badoption.Listable[netip.Addr]
+			localAddress *badoption.Addr
+		}{
+			{
+				name:    "explicit loopback next_hop",
+				nextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("::1")},
+			},
+			{
+				name:         "loopback local_address fallback",
+				localAddress: addrPtr("::1"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := box.New(box.Options{
+					Context: include.Context(context.Background()),
+					Options: option.Options{
+						Log: &option.LogOptions{Disabled: true},
+						Services: []option.Service{
+							{
+								Type: C.TypeBGP,
+								Tag:  "bgp-v6-nh-loopback",
+								Options: &option.BGPServiceOptions{
+									RouterID: addrPtr("192.0.2.1"),
+									LocalAS:  65001,
+									BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+										Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("2001:db8:1::/48")},
+										Families: badoption.Listable[string]{"ipv6"},
+										NextHop:  tc.nextHop,
+									},
+									Peers: []option.BGPPeerOptions{
+										{
+											RemoteAddress: addrPtr("::1"),
+											LocalAddress:  tc.localAddress,
+											RemoteAS:      65002,
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+				assert.NoError(t, err)
+			})
+		}
+	})
 
 	t.Run("accepts link-local local_address with explicit global IPv6 next_hop", func(t *testing.T) {
 		_, err := box.New(box.Options{
@@ -2140,20 +2196,27 @@ func TestBGPService_MultiPeerSharedAndIsolatedGroups(t *testing.T) {
 			},
 		})
 
-		for name, p := range map[string]*localBGPPeer{"peer1": peer1, "peer2": peer2} {
+		peers := []struct {
+			name string
+			peer *localBGPPeer
+		}{
+			{name: "peer1", peer: peer1},
+			{name: "peer2", peer: peer2},
+		}
+		for _, tc := range peers {
 			require.Eventually(t, func() bool {
-				p.plugin.mu.Lock()
-				defer p.plugin.mu.Unlock()
-				return p.plugin.ipv4EoRCount >= 1
-			}, 5*time.Second, 20*time.Millisecond, "%s initial EoR", name)
-			assert.Equal(t, []string{"10.0.0.0/24"}, p.plugin.ipv4Prefixes(), name)
+				tc.peer.plugin.mu.Lock()
+				defer tc.peer.plugin.mu.Unlock()
+				return tc.peer.plugin.ipv4EoRCount >= 1
+			}, 5*time.Second, 20*time.Millisecond, "%s initial EoR", tc.name)
+			assert.Equal(t, []string{"10.0.0.0/24"}, tc.peer.plugin.ipv4Prefixes(), tc.name)
 		}
 
 		writeJSONRuleSet(t, rsPath, "10.0.0.0/24", "10.2.0.0/24")
-		for name, p := range map[string]*localBGPPeer{"peer1": peer1, "peer2": peer2} {
+		for _, tc := range peers {
 			require.Eventually(t, func() bool {
-				return slices.Equal(p.plugin.ipv4Prefixes(), []string{"10.0.0.0/24", "10.2.0.0/24"})
-			}, 5*time.Second, 20*time.Millisecond, "%s reload update", name)
+				return slices.Equal(tc.peer.plugin.ipv4Prefixes(), []string{"10.0.0.0/24", "10.2.0.0/24"})
+			}, 5*time.Second, 20*time.Millisecond, "%s reload update", tc.name)
 		}
 	})
 

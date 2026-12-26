@@ -219,7 +219,7 @@ func (c *peerController) runSession(sess *peerSession) {
 		}
 		sent = target
 		if added > 0 || removed > 0 {
-			c.logger.Info("peer ", c.cfg.remoteAddr, " updated; announced +", added, ", withdrawn -", removed)
+			c.logger.Info("peer ", c.cfg.remoteAddr, " updated; announced ", added, ", withdrawn ", removed)
 		}
 	}
 }
@@ -271,7 +271,7 @@ func (c *peerController) sendFullSync(sess *peerSession, snap *prefixSnapshot, s
 func (c *peerController) sendDelta(sess *peerSession, prev, next *prefixSnapshot, scratch []byte) (added int, removed int, err error) {
 	if sess.ipv4 {
 		announce := newIPv4AnnouncePacker(sess.writer, c.cfg.encodedAttrs.ipv4Attrs, scratch)
-		err = diffIPv4Added(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
+		err = diffAdded(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
 			added++
 			return announce.add(p)
 		})
@@ -283,7 +283,7 @@ func (c *peerController) sendDelta(sess *peerSession, prev, next *prefixSnapshot
 		}
 
 		withdraw := newIPv4WithdrawPacker(sess.writer, scratch)
-		err = diffIPv4Removed(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
+		err = diffRemoved(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
 			removed++
 			return withdraw.add(p)
 		})
@@ -297,7 +297,7 @@ func (c *peerController) sendDelta(sess *peerSession, prev, next *prefixSnapshot
 
 	if sess.ipv6 {
 		announce := newIPv6AnnouncePacker(sess.writer, c.cfg.encodedAttrs.ipv6Attrs, c.cfg.encodedAttrs.ipv6NH, scratch)
-		err = diffIPv6Added(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
+		err = diffAdded(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
 			added++
 			return announce.add(p)
 		})
@@ -309,7 +309,7 @@ func (c *peerController) sendDelta(sess *peerSession, prev, next *prefixSnapshot
 		}
 
 		withdraw := newIPv6WithdrawPacker(sess.writer, scratch)
-		err = diffIPv6Removed(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
+		err = diffRemoved(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
 			removed++
 			return withdraw.add(p)
 		})

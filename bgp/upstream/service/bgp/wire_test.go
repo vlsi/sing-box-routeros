@@ -525,24 +525,29 @@ func TestWireEncodingEdgesBoundariesAndErrors(t *testing.T) {
 		assert.Equal(t, comms64, u.communities)
 	})
 
-	t.Run("oversized attributes exceeding 4077-byte UPDATE body limit are rejected", func(t *testing.T) {
-		huge := make([]uint32, 1020) // 4080 bytes > 4077
+	t.Run("oversized attributes exceeding per-family path attribute budgets are rejected with exact limits", func(t *testing.T) {
+		// 1015 communities = 4060 bytes + 4-byte attr header + ORIGIN(4) + AS_PATH(10) + NEXT_HOP(7) = 4085 bytes > 4068.
+		// Test right above the per-family budgets (4068 for IPv4, 4031 for IPv6) as well as > 4077.
+		justOverV4 := make([]uint32, 1012) // 4048 + 4 + 4 + 10 + 7 = 4073 bytes (> 4068, <= 4077)
 		_, err4 := encodeRouteAttributes(routeAttributes{
 			origin:      0,
 			localAS:     65001,
 			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
-			communities: huge,
+			communities: justOverV4,
 		})
 		require.Error(t, err4)
+		assert.Contains(t, err4.Error(), "4068")
 		assert.Contains(t, err4.Error(), "4077")
 
+		justOverV6 := make([]uint32, 1005) // 4020 + 4 + 4 + 10 = 4038 bytes (> 4031, <= 4077)
 		_, err6 := encodeRouteAttributes(routeAttributes{
 			origin:      0,
 			localAS:     65001,
 			ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
-			communities: huge,
+			communities: justOverV6,
 		})
 		require.Error(t, err6)
+		assert.Contains(t, err6.Error(), "4031")
 		assert.Contains(t, err6.Error(), "4077")
 	})
 

@@ -5,6 +5,7 @@ package bgp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -583,23 +584,11 @@ func (noopRawConn) Write(fn func(fd uintptr) bool) error {
 }
 
 func (l *recordingWarnLogger) Warn(args ...any) {
-	var b strings.Builder
-	for _, arg := range args {
-		if s, ok := arg.(string); ok {
-			b.WriteString(s)
-		}
-	}
-	l.warnings = append(l.warnings, b.String())
+	l.warnings = append(l.warnings, fmt.Sprint(args...))
 }
 
 func (l *recordingWarnLogger) Debug(args ...any) {
-	var b strings.Builder
-	for _, arg := range args {
-		if s, ok := arg.(string); ok {
-			b.WriteString(s)
-		}
-	}
-	l.debugs = append(l.debugs, b.String())
+	l.debugs = append(l.debugs, fmt.Sprint(args...))
 }
 
 func TestNewCoreBGPLoggerRoutingAndFormatGroupPeers(t *testing.T) {
@@ -657,7 +646,8 @@ func TestPeerController_HandleInboundUpdateIgnoresEoRAndWarnsOnceOnNonEoR(t *tes
 	}
 	assert.Nil(t, sess.handleInboundUpdate(peer, nonEoR))
 	assert.Nil(t, sess.handleInboundUpdate(peer, nonEoR))
-	assert.Len(t, logger.warnings, 1, "repeated non-EoR inbound UPDATEs must warn once per session")
+	require.Len(t, logger.warnings, 1, "repeated non-EoR inbound UPDATEs must warn once per session")
+	assert.Contains(t, logger.warnings[0], "ignoring inbound UPDATE from peer 127.0.0.1")
 }
 
 func TestSocketOptionsAndControlHooks(t *testing.T) {
@@ -932,7 +922,7 @@ func TestResolvePeerOptions_DocumentedDefaultsAndStartErrors(t *testing.T) {
 		})
 		require.NoError(t, err)
 		svc := svcIface.(*Service)
-		assert.Equal(t, "127.0.0.1:179", svc.listenAddr)
+		assert.Equal(t, netip.MustParseAddrPort("127.0.0.1:179"), svc.listenAddr)
 		require.Len(t, svc.peers, 1)
 		cfg := svc.peers[0].cfg
 		assert.Equal(t, uint16(179), cfg.remotePort)

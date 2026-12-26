@@ -273,11 +273,11 @@ func TestDiffIPv4_ExactDeltaAcrossMergeSplitAndUnchanged(t *testing.T) {
 	require.NoError(t, err)
 
 	var added, removed []string
-	require.NoError(t, diffIPv4Added(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
+	require.NoError(t, diffAdded(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
 		added = append(added, p.toNetip().String())
 		return nil
 	}))
-	require.NoError(t, diffIPv4Removed(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
+	require.NoError(t, diffRemoved(prev.ipv4, next.ipv4, func(p ipv4Prefix) error {
 		removed = append(removed, p.toNetip().String())
 		return nil
 	}))
@@ -303,8 +303,8 @@ func TestNormalizePrefix_PreservesIPv4MappedIPv6Family(t *testing.T) {
 		assert.Equal(t, []string{"::ffff:10.0.0.0/120"}, ipv6Strings(snap.ipv6))
 
 		var added, removed int
-		require.NoError(t, diffIPv4Added(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { added++; return nil }))
-		require.NoError(t, diffIPv4Removed(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { removed++; return nil }))
+		require.NoError(t, diffAdded(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { added++; return nil }))
+		require.NoError(t, diffRemoved(snap.ipv4, snap.ipv4, func(ipv4Prefix) error { removed++; return nil }))
 		assert.Equal(t, 0, added)
 		assert.Equal(t, 0, removed)
 	})
@@ -405,11 +405,11 @@ func TestDiffIPv4AndIPv6_CompareTailRemovalAndErrors(t *testing.T) {
 			{addr: [4]byte{10, 1, 0, 0}, bits: 24},
 		}
 		var added, removed []string
-		require.NoError(t, diffIPv4Added(prev, next, func(p ipv4Prefix) error {
+		require.NoError(t, diffAdded(prev, next, func(p ipv4Prefix) error {
 			added = append(added, p.toNetip().String())
 			return nil
 		}))
-		require.NoError(t, diffIPv4Removed(prev, next, func(p ipv4Prefix) error {
+		require.NoError(t, diffRemoved(prev, next, func(p ipv4Prefix) error {
 			removed = append(removed, p.toNetip().String())
 			return nil
 		}))
@@ -417,10 +417,10 @@ func TestDiffIPv4AndIPv6_CompareTailRemovalAndErrors(t *testing.T) {
 		assert.Equal(t, []string{"10.0.0.0/24", "192.0.2.0/24"}, removed)
 
 		sentinel := errors.New("stop")
-		assert.ErrorIs(t, diffIPv4Added(prev, next, func(ipv4Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv4Added(next, prev, func(ipv4Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv4Removed(prev, next, func(ipv4Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv4Removed(prev[1:], next[1:], func(ipv4Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffAdded(prev, next, func(ipv4Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffAdded(next, prev, func(ipv4Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffRemoved(prev, next, func(ipv4Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffRemoved(prev[1:], next[1:], func(ipv4Prefix) error { return sentinel }), sentinel)
 	})
 
 	t.Run("ipv6 compare and diff across merge split unchanged tail removal and callback errors", func(t *testing.T) {
@@ -453,11 +453,11 @@ func TestDiffIPv4AndIPv6_CompareTailRemovalAndErrors(t *testing.T) {
 		require.NoError(t, err)
 
 		var added, removed []string
-		require.NoError(t, diffIPv6Added(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
+		require.NoError(t, diffAdded(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
 			added = append(added, p.toNetip().String())
 			return nil
 		}))
-		require.NoError(t, diffIPv6Removed(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
+		require.NoError(t, diffRemoved(prev.ipv6, next.ipv6, func(p ipv6Prefix) error {
 			removed = append(removed, p.toNetip().String())
 			return nil
 		}))
@@ -465,9 +465,9 @@ func TestDiffIPv4AndIPv6_CompareTailRemovalAndErrors(t *testing.T) {
 		assert.Equal(t, []string{"2001:db8::/48", "2001:db8:20::/47", "2001:db8:ff00::/48"}, removed)
 
 		sentinel := errors.New("stop6")
-		assert.ErrorIs(t, diffIPv6Added(prev.ipv6, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv6Added(nil, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv6Removed(prev.ipv6, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
-		assert.ErrorIs(t, diffIPv6Removed(prev.ipv6, nil, func(ipv6Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffAdded(prev.ipv6, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffAdded(nil, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffRemoved(prev.ipv6, next.ipv6, func(ipv6Prefix) error { return sentinel }), sentinel)
+		assert.ErrorIs(t, diffRemoved(prev.ipv6, nil, func(ipv6Prefix) error { return sentinel }), sentinel)
 	})
 }

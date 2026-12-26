@@ -241,9 +241,13 @@ func normalizePrefix(p netip.Prefix) netip.Prefix {
 	return p.Masked()
 }
 
-// diffIPv4Added invokes fn for every prefix present in next but absent in prev.
-// Both slices must be strictly sorted by ipv4Prefix.compare.
-func diffIPv4Added(prev, next []ipv4Prefix, fn func(ipv4Prefix) error) error {
+type orderedPrefix[T any] interface {
+	compare(T) int
+}
+
+// diffAdded invokes fn for every prefix present in next but absent in prev.
+// Both slices must be strictly sorted by T.compare.
+func diffAdded[T orderedPrefix[T]](prev, next []T, fn func(T) error) error {
 	i, j := 0, 0
 	for i < len(prev) && j < len(next) {
 		switch prev[i].compare(next[j]) {
@@ -267,61 +271,9 @@ func diffIPv4Added(prev, next []ipv4Prefix, fn func(ipv4Prefix) error) error {
 	return nil
 }
 
-// diffIPv4Removed invokes fn for every prefix present in prev but absent in next.
-// Both slices must be strictly sorted by ipv4Prefix.compare.
-func diffIPv4Removed(prev, next []ipv4Prefix, fn func(ipv4Prefix) error) error {
-	i, j := 0, 0
-	for i < len(prev) && j < len(next) {
-		switch prev[i].compare(next[j]) {
-		case -1:
-			if err := fn(prev[i]); err != nil {
-				return err
-			}
-			i++
-		case 0:
-			i++
-			j++
-		case 1:
-			j++
-		}
-	}
-	for ; i < len(prev); i++ {
-		if err := fn(prev[i]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// diffIPv6Added invokes fn for every prefix present in next but absent in prev.
-// Both slices must be strictly sorted by ipv6Prefix.compare.
-func diffIPv6Added(prev, next []ipv6Prefix, fn func(ipv6Prefix) error) error {
-	i, j := 0, 0
-	for i < len(prev) && j < len(next) {
-		switch prev[i].compare(next[j]) {
-		case -1:
-			i++
-		case 0:
-			i++
-			j++
-		case 1:
-			if err := fn(next[j]); err != nil {
-				return err
-			}
-			j++
-		}
-	}
-	for ; j < len(next); j++ {
-		if err := fn(next[j]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// diffIPv6Removed invokes fn for every prefix present in prev but absent in next.
-// Both slices must be strictly sorted by ipv6Prefix.compare.
-func diffIPv6Removed(prev, next []ipv6Prefix, fn func(ipv6Prefix) error) error {
+// diffRemoved invokes fn for every prefix present in prev but absent in next.
+// Both slices must be strictly sorted by T.compare.
+func diffRemoved[T orderedPrefix[T]](prev, next []T, fn func(T) error) error {
 	i, j := 0, 0
 	for i < len(prev) && j < len(next) {
 		switch prev[i].compare(next[j]) {

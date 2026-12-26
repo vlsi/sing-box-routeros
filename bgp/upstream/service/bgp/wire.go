@@ -54,8 +54,6 @@ type encodedRouteAttributes struct {
 	ipv4Attrs []byte
 	ipv6Attrs []byte
 	ipv6NH    [16]byte
-	hasIPv4   bool
-	hasIPv6   bool
 }
 
 func encodeRouteAttributes(attrs routeAttributes) (*encodedRouteAttributes, error) {
@@ -68,22 +66,22 @@ func encodeRouteAttributes(attrs routeAttributes) (*encodedRouteAttributes, erro
 		ipv4 = appendPathAttr(ipv4, attrFlagTransitive, corebgp.PATH_ATTR_NEXT_HOP, attrs.ipv4NextHop.AsSlice())
 		// Reserve 4 bytes for the UPDATE framing fields (withdrawn length +
 		// path attribute length) plus at least 5 bytes for one /32 IPv4 NLRI.
-		if 4+len(ipv4)+5 > maxUpdateBodyLen {
-			return nil, fmt.Errorf("IPv4 path attributes length (%d bytes) exceeds BGP UPDATE body limit (%d bytes)", len(ipv4), maxUpdateBodyLen)
+		const maxIPv4AttrsLen = maxUpdateBodyLen - 4 - 5
+		if len(ipv4) > maxIPv4AttrsLen {
+			return nil, fmt.Errorf("IPv4 path attributes length (%d bytes) exceeds maximum %d bytes (4077-byte BGP UPDATE body minus 9 bytes framing/NLRI reserve)", len(ipv4), maxIPv4AttrsLen)
 		}
 		out.ipv4Attrs = ipv4
-		out.hasIPv4 = true
 	}
 
 	if attrs.ipv6NextHop.Is6() {
 		// Reserve 4 bytes for UPDATE framing + 4 bytes MP_REACH header + 21 bytes
 		// MP_REACH prefix (AFI/SAFI/NHLen/16B NH/Reserved) + 17 bytes for one /128.
-		if 4+len(common)+4+21+17 > maxUpdateBodyLen {
-			return nil, fmt.Errorf("IPv6 path attributes length (%d bytes) exceeds BGP UPDATE body limit (%d bytes)", len(common), maxUpdateBodyLen)
+		const maxIPv6AttrsLen = maxUpdateBodyLen - 4 - 4 - 21 - 17
+		if len(common) > maxIPv6AttrsLen {
+			return nil, fmt.Errorf("IPv6 path attributes length (%d bytes) exceeds maximum %d bytes (4077-byte BGP UPDATE body minus 46 bytes framing/MP_REACH reserve)", len(common), maxIPv6AttrsLen)
 		}
 		out.ipv6Attrs = common
 		out.ipv6NH = attrs.ipv6NextHop.As16()
-		out.hasIPv6 = true
 	}
 
 	return out, nil
