@@ -210,9 +210,9 @@ Exact `MemProfileRate = 1` heap profiles (`exact_geoip_no_bgp.heap.pprof` vs `ex
      - **Combined-policy path** (`example.json`: `rule_set` + `prefixes: ["198.18.0.0/15"]` + `exclude_prefixes: ["192.0.2.0/24"]`, built via `netipx.IPSetBuilder`): **8.98 MiB** (`9411790` bytes) temporary `TotalAlloc` per IPv4 build (**10.03 MiB** / `10519160` bytes dual-stack), which is reclaimed on GC (post-GC heap delta stays **+91.1 KiB** steady-state and **+95.0 KiB** after reload) while leaving higher transient RSS (`+6.45 MiB` startup, `+3.86 MiB` after reload vs matched reload baseline) on macOS.
    - Delta transmission itself walks the old and new sorted slices with a zero-allocation two-pointer scan into the peer's reusable `4 KiB` UPDATE buffer.
 6. **Binary size overhead (`GOOS=linux GOARCH=arm64 CGO_ENABLED=0`)**:
-   - Without `with_bgp`: `66191484` bytes (`63.13 MiB`, SHA-256 `89a5051263c3d5459c836dbe3cae0e41f7432bf7a1ffc828c79e51d0df0c9b53`)
+   - Without `with_bgp`: `66191484` bytes (`63.13 MiB`, SHA-256 `917c518879cced65390b4106d39b84097d7678f9e29effa1e6ed14c694d7177b`)
    - With `with_bgp`: `66388092` bytes (`63.31 MiB`, **+196608 bytes / +192 KiB / +0.30%**)
-   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `c1ab3f9631e6f21a8c4e1118defd474719a80ce6c7bc16d36a75ea519b7fc49a`.
+   - Two consecutive builds of `./bgp/build-binary.sh` produced identical SHA-256 `4c042a428a80dd2e84114b4c658be8880580f7319187aec76c46ecb9b368c501`.
 
 ### Measurement limitations and container verification
 

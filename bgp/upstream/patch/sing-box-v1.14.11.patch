@@ -69,7 +69,7 @@
  	if err != nil {
  		return err
  	}
-@@ -64,3 +71,42 @@
+@@ -64,3 +71,45 @@
  		return registryUnion(builder, registry, []string{C.TypeCCM, C.TypeOCM}, true)
  	})
  }
@@ -83,6 +83,9 @@
 +		}
 +		if err := json.UnmarshalContext(ctx, optBytes, &raw); err != nil {
 +			return nil, err
++		}
++		if raw == nil {
++			raw = make(map[string]json.RawMessage)
 +		}
 +	}
 +	headerBytes, err := json.MarshalContext(ctx, header)

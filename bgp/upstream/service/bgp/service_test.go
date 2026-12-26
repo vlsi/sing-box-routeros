@@ -2973,6 +2973,16 @@ func TestBGPService_PerPeerOverridesAndExplicitClear(t *testing.T) {
 		assert.NotNil(t, bgpOpts.Peers[1].RuleSet, "explicit [] rule_set must survive marshal round-trip")
 		assert.Empty(t, bgpOpts.Peers[1].RuleSet)
 		assert.Nil(t, bgpOpts.Peers[1].ExcludePrefixes, "omitted exclude_prefixes must stay nil across marshal round-trip")
+
+		// Typed-nil Options must marshal cleanly without panicking on a nil map.
+		nilOptsSvc := option.Service{
+			Type:    C.TypeBGP,
+			Tag:     "bgp-nil",
+			Options: (*option.BGPServiceOptions)(nil),
+		}
+		nilEncoded, err := sjson.MarshalContext(ctx, &nilOptsSvc)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"bgp","tag":"bgp-nil"}`, string(nilEncoded))
 	})
 }
 
