@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/bgp"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -1746,4 +1748,144 @@ func TestBGPService_RollbackClosesListenerUnderSingleThread(t *testing.T) {
 		require.NoError(t, err, "iteration %d: rollback must close bgp-1 listener", i)
 		_ = lis.Close()
 	}
+}
+
+type capturingLogWriter struct {
+	mu      sync.Mutex
+	entries []capturedLogEntry
+}
+
+type capturedLogEntry struct {
+	level   log.Level
+	message string
+}
+
+func (w *capturingLogWriter) WriteMessage(level log.Level, message string) {
+	w.mu.Lock()
+	w.entries = append(w.entries, capturedLogEntry{level: level, message: message})
+	w.mu.Unlock()
+}
+
+func (w *capturingLogWriter) countMatching(substr string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	count := 0
+	for _, e := range w.entries {
+		if strings.Contains(e.message, substr) {
+			count++
+		}
+	}
+	return count
+}
+
+func (w *capturingLogWriter) hasWarningMatching(substr string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, e := range w.entries {
+		if e.level <= log.LevelWarn && strings.Contains(e.message, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *capturingLogWriter) allMessages() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]string, len(w.entries))
+	for i, e := range w.entries {
+		out[i] = e.message
+	}
+	return out
+}
+
+func newTestBoxWithLogger(t *testing.T, opts option.Options) (*box.Box, *capturingLogWriter) {
+	t.Helper()
+	writer := &capturingLogWriter{}
+	opts.Log = &option.LogOptions{
+		Level:        "warn",
+		DisableColor: true,
+	}
+	instance, err := box.New(box.Options{
+		Context:           include.Context(context.Background()),
+		Options:           opts,
+		PlatformLogWriter: writer,
+	})
+	require.NoError(t, err)
+	require.NoError(t, instance.Start())
+	t.Cleanup(func() {
+		_ = instance.Close()
+	})
+	return instance, writer
+}
+
+func TestBGPService_LogsSessionAndDialDiagnostics(t *testing.T) {
+	t.Run("mismatched remote_as logs Bad Peer AS and damping", func(t *testing.T) {
+		// Remote peer announces AS 65999 while sing-box expects AS 65002.
+		peer := startPassiveLocalPeer(t, "192.0.2.254", 65999, 65001, 0, true, false)
+		_, logs := newTestBoxWithLogger(t, option.Options{
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-bad-as",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+							ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+						},
+						Peers: []option.BGPPeerOptions{
+							{
+								RemoteAddress: addrPtr("127.0.0.1"),
+								RemotePort:    peer.port,
+								RemoteAS:      65002,
+							},
+						},
+					},
+				},
+			},
+		})
+
+		require.Eventually(t, func() bool {
+			return logs.hasWarningMatching("Bad Peer AS") && logs.hasWarningMatching("damping peer")
+		}, 5*time.Second, 20*time.Millisecond, "expected Bad Peer AS and damping diagnostics; got %v", logs.allMessages())
+	})
+
+	t.Run("failing dial control hook logs option name and error once across retries", func(t *testing.T) {
+		_, logs := newTestBoxWithLogger(t, option.Options{
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-bad-iface",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							Prefixes:         badoption.Listable[netip.Prefix]{netip.MustParsePrefix("198.51.100.0/24")},
+							ConnectRetryTime: badoption.Duration(50 * time.Millisecond),
+							IdleHoldTime:     badoption.Duration(20 * time.Millisecond),
+						},
+						Peers: []option.BGPPeerOptions{
+							{
+								RemoteAddress: addrPtr("192.0.2.1"),
+								RemotePort:    179,
+								RemoteAS:      65002,
+								BindInterface: "no-such-bgp-iface-999",
+							},
+						},
+					},
+				},
+			},
+		})
+
+		require.Eventually(t, func() bool {
+			return logs.hasWarningMatching("bind_interface no-such-bgp-iface-999")
+		}, 5*time.Second, 20*time.Millisecond, "expected bind_interface dial error in logs; got %v", logs.allMessages())
+
+		// Allow several retries and verify the identical dial error is not flooded.
+		time.Sleep(150 * time.Millisecond)
+		assert.Equal(t, 1, logs.countMatching("FSM-out dial error"), "identical dial errors must not flood logs")
+	})
 }

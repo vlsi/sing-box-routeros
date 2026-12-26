@@ -34,6 +34,7 @@ const (
 	defaultBGPPort      uint16 = 179
 	minHoldTimeSeconds  uint16 = 3
 	maxHoldTimeSeconds  uint16 = 65535
+	maxTCPMD5KeyLen            = 80
 	defaultHoldTime            = 90 * time.Second
 	defaultConnectRetry        = 5 * time.Second
 	defaultIdleHoldTime        = 5 * time.Second
@@ -255,8 +256,19 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+func (s *Service) newCoreBGPLogger() corebgp.Logger {
+	return func(v ...interface{}) {
+		msg := fmt.Sprint(v...)
+		if strings.Contains(msg, "error:") || strings.Contains(msg, "damping peer") || strings.Contains(msg, "rejecting inbound") {
+			s.logger.Warn("corebgp: ", msg)
+			return
+		}
+		s.logger.Debug("corebgp: ", msg)
+	}
+}
+
 func (s *Service) startServer(scope *adapter.Scope) error {
-	server, err := corebgp.NewServer(s.routerID)
+	server, err := corebgp.NewServer(s.routerID, corebgp.WithLogger(s.newCoreBGPLogger()))
 	if err != nil {
 		return E.Cause(err, "create BGP server")
 	}
@@ -512,8 +524,8 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 	if routingMark > 0 && !C.IsLinux {
 		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`routing_mark` is only supported on Linux")
 	}
-	if peer.MD5Password != "" && !platformSupportsMD5 {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`md5_password` is only supported on Linux")
+	if err := validateMD5Password(peer.MD5Password, platformSupportsMD5); err != nil {
+		return resolvedPeerConfig{}, announcementGroupSpec{}, err
 	}
 	if peer.TTL > 0 && !platformSupportsTTL {
 		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("`ttl` is not supported on this platform")
@@ -843,13 +855,40 @@ func dedupSortedStrings(in []string) []string {
 	return slices.Compact(out)
 }
 
+func validateMD5Password(password string, supported bool) error {
+	if password == "" {
+		return nil
+	}
+	if !supported {
+		return E.New("`md5_password` is only supported on Linux")
+	}
+	if len(password) > maxTCPMD5KeyLen {
+		return E.New("`md5_password` length (", len(password), " bytes) exceeds maximum ", maxTCPMD5KeyLen, " bytes")
+	}
+	return nil
+}
+
 func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.InterfaceFinder) func(network, address string, c syscall.RawConn) error {
 	var fn control.Func
 	if cfg.bindInterface != "" {
-		fn = control.Append(fn, control.BindToInterface(interfaceFinder, cfg.bindInterface, -1))
+		bindIface := cfg.bindInterface
+		bindFn := control.BindToInterface(interfaceFinder, bindIface, -1)
+		fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+			if err := bindFn(network, address, conn); err != nil {
+				return E.Cause(err, "bind_interface ", bindIface)
+			}
+			return nil
+		})
 	}
 	if cfg.routingMark > 0 {
-		fn = control.Append(fn, control.RoutingMark(cfg.routingMark))
+		mark := cfg.routingMark
+		markFn := control.RoutingMark(mark)
+		fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+			if err := markFn(network, address, conn); err != nil {
+				return E.Cause(err, "routing_mark ", mark)
+			}
+			return nil
+		})
 	}
 	if cfg.ttl > 0 {
 		isV4 := cfg.remoteAddr.Is4()
@@ -859,9 +898,12 @@ func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.Interfac
 			if err := rawConn.Control(func(fd uintptr) {
 				setErr = setSocketTTL(int(fd), isV4, ttl)
 			}); err != nil {
-				return err
+				return E.Cause(err, "ttl ", ttl)
 			}
-			return setErr
+			if setErr != nil {
+				return E.Cause(setErr, "ttl ", ttl)
+			}
+			return nil
 		})
 	}
 	if cfg.md5Password != "" {
@@ -872,9 +914,12 @@ func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.Interfac
 			if err := rawConn.Control(func(fd uintptr) {
 				setErr = setSocketMD5(int(fd), remoteAddr, password)
 			}); err != nil {
-				return err
+				return E.Cause(err, "md5_password for ", remoteAddr)
 			}
-			return setErr
+			if setErr != nil {
+				return E.Cause(setErr, "md5_password for ", remoteAddr)
+			}
+			return nil
 		})
 	}
 	return fn

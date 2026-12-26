@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -160,3 +161,23 @@ func (p *notifyPlugin) OnEstablished(_ corebgp.PeerConfig, _ corebgp.UpdateMessa
 	return nil
 }
 func (p *notifyPlugin) OnClose(_ corebgp.PeerConfig) {}
+
+func TestValidateMD5PasswordLength(t *testing.T) {
+	t.Run("empty password is accepted regardless of platform", func(t *testing.T) {
+		assert.NoError(t, validateMD5Password("", false))
+		assert.NoError(t, validateMD5Password("", true))
+	})
+	t.Run("non-linux rejects non-empty password", func(t *testing.T) {
+		err := validateMD5Password("secret", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "only supported on Linux")
+	})
+	t.Run("80-byte password is accepted on Linux", func(t *testing.T) {
+		assert.NoError(t, validateMD5Password(strings.Repeat("a", 80), true))
+	})
+	t.Run("81-byte password is rejected on Linux", func(t *testing.T) {
+		err := validateMD5Password(strings.Repeat("a", 81), true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "80")
+	})
+}

@@ -67,7 +67,7 @@ All fields below can be set at the service level as defaults and overridden on a
 | `min_ipv6_prefix_length`, `max_ipv6_prefix_length` | uint8 | `0`, `128` | Allowed IPv6 prefix length range. Any prefix outside the range fails startup or rejects a reload. |
 | `hold_time` | duration | `"90s"` | BGP hold time in whole seconds (`"0s"` or `3s`–`65535s`). Keepalive interval is `hold_time / 3` when non-zero; `"0s"` (or negotiating `0` from the peer) disables both HoldTimer and KeepaliveTimer per RFC 4271. |
 | `connect_retry_time` | duration | `"5s"` | Outbound TCP dial timeout / connect retry interval. |
-| `idle_hold_time` | duration | `"5s"` | Delay before re-dialing after a session drops. |
+| `idle_hold_time` | duration | `"5s"` | Delay before re-dialing after a normal drop or `Cease`. Protocol errors that trigger peer oscillation damping impose `corebgp`'s 60s–300s hold-down instead, during which inbound connections are also refused. |
 
 ### Peer options
 
@@ -79,7 +79,7 @@ All fields below can be set at the service level as defaults and overridden on a
 | `local_as` | uint32 | service `local_as` | Per-peer local ASN override. |
 | `local_address` | IP string | unset | Source IP for outbound dials and destination IP check for inbound connections. Must match `remote_address` IP family. |
 | `passive` | bool | `false` | When `true`, does not dial out and accepts only inbound connections. Requires `listen` or `listen_port`. |
-| `md5_password` | string | unset | Linux TCP MD5 signature (`RFC 2385`). Rejected on non-Linux platforms. |
+| `md5_password` | string | unset | Linux TCP MD5 signature (`RFC 2385`, up to 80 bytes). Rejected on non-Linux platforms. |
 | `ttl` | uint8 | unset | Sets `IP_TTL` / `IPV6_UNICAST_HOPS` on outbound TCP sockets (for example, `1` for direct eBGP or `255` for GTSM). |
 | `bind_interface` | string | service `bind_interface` | Per-peer outbound interface binding. |
 | `routing_mark` | uint32 / hex | service `routing_mark` | Per-peer Linux `SO_MARK`. |
