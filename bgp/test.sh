@@ -19,8 +19,9 @@ trap 'rm -rf "$work_dir"' EXIT
 (
     cd "$work_dir/sing-box"
 
-    echo "=== Verify stub build (without with_bgp) ==="
+    echo "=== Verify stub build and test (without with_bgp) ==="
     go build ./include ./option
+    go test -v -count=1 -run '^TestBGPServiceStub_' ./include
 
     echo "=== Verify Linux ARM64 cross-compile (with_bgp) ==="
     CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags with_bgp ./service/bgp ./include ./option

@@ -3,6 +3,7 @@
 package bgp
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -13,9 +14,14 @@ import (
 
 type recordingUpdateWriter struct {
 	updates [][]byte
+	failAt  int
+	err     error
 }
 
 func (w *recordingUpdateWriter) WriteUpdate(b []byte) error {
+	if w.err != nil && len(w.updates) >= w.failAt {
+		return w.err
+	}
 	cp := make([]byte, len(b))
 	copy(cp, b)
 	w.updates = append(w.updates, cp)
@@ -176,7 +182,7 @@ func TestWireIPv4Announce_EBGPAttributesAndMultiPacketPacking(t *testing.T) {
 		u := &decodedUpdate{}
 		require.NoError(t, decoder.Decode(u, raw), "decode packet %d", idx)
 		assert.True(t, u.hasOrigin)
-		assert.Equal(t, originIGP, u.origin)
+		assert.Equal(t, uint8(0), u.origin, "RFC 4271 ORIGIN IGP must be 0")
 		assert.Equal(t, []uint32{4200000001}, u.asPath)
 		assert.Equal(t, netip.MustParseAddr("192.0.2.1"), u.nextHop)
 		assert.True(t, u.hasMED)
@@ -210,7 +216,7 @@ func TestWireIPv4Announce_IBGPEmptyASPathAndLocalPref(t *testing.T) {
 
 	u := &decodedUpdate{}
 	require.NoError(t, newTestUpdateDecoder().Decode(u, writer.updates[0]))
-	assert.Equal(t, originIncomplete, u.origin)
+	assert.Equal(t, uint8(2), u.origin, "RFC 4271 ORIGIN INCOMPLETE must be 2")
 	assert.Empty(t, u.asPath)
 	assert.True(t, u.hasLocalPref)
 	assert.Equal(t, uint32(150), u.localPref)
@@ -245,107 +251,384 @@ func TestWireIPv4Withdraw_MultiPacketPacking(t *testing.T) {
 }
 
 func TestWireIPv6_AnnounceAndWithdrawMPBGP(t *testing.T) {
-	attrs, err := encodeRouteAttributes(routeAttributes{
-		origin:      originIGP,
-		localAS:     65001,
-		isIBGP:      false,
-		ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+	t.Run("announce spans multiple MP_REACH_NLRI packets", func(t *testing.T) {
+		attrs, err := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			isIBGP:      false,
+			ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+		})
+		require.NoError(t, err)
+
+		want := make([]netip.Prefix, 0, 700)
+		writer := &recordingUpdateWriter{}
+		announce := newIPv6AnnouncePacker(writer, attrs.ipv6Attrs, attrs.ipv6NH, make([]byte, 0, maxUpdateBodyLen))
+		for i := 0; i < 700; i++ {
+			var raw [16]byte
+			raw[0] = 0x20
+			raw[1] = 0x01
+			raw[2] = 0x0d
+			raw[3] = 0xb8
+			raw[4] = byte(i >> 8)
+			raw[5] = byte(i & 0xFF)
+			p := ipv6Prefix{addr: raw, bits: 48}
+			want = append(want, p.toNetip())
+			require.NoError(t, announce.add(p))
+		}
+		require.NoError(t, announce.flush())
+		require.Greater(t, len(writer.updates), 1)
+
+		decoder := newTestUpdateDecoder()
+		var gotAnnounced []netip.Prefix
+		for idx, raw := range writer.updates {
+			assert.LessOrEqual(t, len(raw), maxUpdateBodyLen, "ipv6 announce packet %d", idx)
+			u := &decodedUpdate{}
+			require.NoError(t, decoder.Decode(u, raw))
+			assert.Equal(t, []netip.Addr{netip.MustParseAddr("2001:db8::1")}, u.ipv6NextHops)
+			assert.Equal(t, []uint32{65001}, u.asPath)
+			gotAnnounced = append(gotAnnounced, u.ipv6NLRI...)
+		}
+		assert.Equal(t, want, gotAnnounced)
 	})
-	require.NoError(t, err)
 
-	// 700 /48 IPv6 prefixes (7 bytes each = 4900 bytes) span two MP_REACH_NLRI
-	// UPDATE packets and require 2-byte extended attribute lengths.
-	want := make([]netip.Prefix, 0, 700)
-	writer := &recordingUpdateWriter{}
-	announce := newIPv6AnnouncePacker(writer, attrs.ipv6Attrs, attrs.ipv6NH, make([]byte, 0, maxUpdateBodyLen))
-	for i := 0; i < 700; i++ {
-		var raw [16]byte
-		raw[0] = 0x20
-		raw[1] = 0x01
-		raw[2] = 0x0d
-		raw[3] = 0xb8
-		raw[4] = byte(i >> 8)
-		raw[5] = byte(i & 0xFF)
-		p := ipv6Prefix{addr: raw, bits: 48}
-		want = append(want, p.toNetip())
-		require.NoError(t, announce.add(p))
-	}
-	require.NoError(t, announce.flush())
-	require.Greater(t, len(writer.updates), 1)
+	t.Run("withdraw spans multiple MP_UNREACH_NLRI packets", func(t *testing.T) {
+		want := make([]netip.Prefix, 0, 700)
+		wWriter := &recordingUpdateWriter{}
+		withdraw := newIPv6WithdrawPacker(wWriter, make([]byte, 0, maxUpdateBodyLen))
+		for i := 0; i < 700; i++ {
+			var raw [16]byte
+			raw[0] = 0x20
+			raw[1] = 0x01
+			raw[2] = 0x0d
+			raw[3] = 0xb8
+			raw[4] = byte(i >> 8)
+			raw[5] = byte(i & 0xFF)
+			p := ipv6Prefix{addr: raw, bits: 48}
+			want = append(want, p.toNetip())
+			require.NoError(t, withdraw.add(p))
+		}
+		require.NoError(t, withdraw.flush())
+		require.Greater(t, len(wWriter.updates), 1)
 
-	decoder := newTestUpdateDecoder()
-	var gotAnnounced []netip.Prefix
-	for idx, raw := range writer.updates {
-		assert.LessOrEqual(t, len(raw), maxUpdateBodyLen, "ipv6 announce packet %d", idx)
-		u := &decodedUpdate{}
-		require.NoError(t, decoder.Decode(u, raw))
-		assert.Equal(t, []netip.Addr{netip.MustParseAddr("2001:db8::1")}, u.ipv6NextHops)
-		assert.Equal(t, []uint32{65001}, u.asPath)
-		gotAnnounced = append(gotAnnounced, u.ipv6NLRI...)
-	}
-	assert.Equal(t, want, gotAnnounced)
-
-	wWriter := &recordingUpdateWriter{}
-	withdraw := newIPv6WithdrawPacker(wWriter, make([]byte, 0, maxUpdateBodyLen))
-	for i := 0; i < 700; i++ {
-		var raw [16]byte
-		raw[0] = 0x20
-		raw[1] = 0x01
-		raw[2] = 0x0d
-		raw[3] = 0xb8
-		raw[4] = byte(i >> 8)
-		raw[5] = byte(i & 0xFF)
-		require.NoError(t, withdraw.add(ipv6Prefix{addr: raw, bits: 48}))
-	}
-	require.NoError(t, withdraw.flush())
-	require.Greater(t, len(wWriter.updates), 1)
-
-	var gotWithdrawn []netip.Prefix
-	for _, raw := range wWriter.updates {
-		assert.LessOrEqual(t, len(raw), maxUpdateBodyLen)
-		u := &decodedUpdate{}
-		require.NoError(t, decoder.Decode(u, raw))
-		gotWithdrawn = append(gotWithdrawn, u.ipv6Withdrawn...)
-	}
-	assert.Equal(t, want, gotWithdrawn)
+		decoder := newTestUpdateDecoder()
+		var gotWithdrawn []netip.Prefix
+		for _, raw := range wWriter.updates {
+			assert.LessOrEqual(t, len(raw), maxUpdateBodyLen)
+			u := &decodedUpdate{}
+			require.NoError(t, decoder.Decode(u, raw))
+			gotWithdrawn = append(gotWithdrawn, u.ipv6Withdrawn...)
+		}
+		assert.Equal(t, want, gotWithdrawn)
+	})
 }
 
 func TestIsEndOfRIB(t *testing.T) {
-	assert.True(t, isEndOfRIB(ipv4EndOfRIB), "ipv4 End-of-RIB")
-	assert.True(t, isEndOfRIB(ipv6EndOfRIB), "ipv6 End-of-RIB")
-	assert.True(t, isEndOfRIB([]byte{0, 0, 0, 7, 0x90, 0x0f, 0, 3, 0, 2, 1}), "extended-length ipv6 End-of-RIB")
-	assert.False(t, isEndOfRIB([]byte{0, 3, 0x18, 10, 0, 0, 0}), "non-empty ipv4 withdraw")
-	assert.False(t, isEndOfRIB([]byte{0, 0, 0, 10, 0x80, 0x0f, 7, 0, 2, 1, 0x20, 0x20, 0x01, 0x0d, 0xb8}), "non-empty ipv6 withdraw")
-	assert.False(t, isEndOfRIB([]byte{0, 0}), "truncated update")
+	cases := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{name: "ipv4 End-of-RIB", body: ipv4EndOfRIB, want: true},
+		{name: "ipv6 End-of-RIB", body: ipv6EndOfRIB, want: true},
+		{name: "extended-length ipv6 End-of-RIB", body: []byte{0, 0, 0, 7, 0x90, 0x0f, 0, 3, 0, 2, 1}, want: true},
+		{name: "non-empty ipv4 withdraw", body: []byte{0, 3, 0x18, 10, 0, 0, 0}, want: false},
+		{name: "valid non-empty ipv6 withdraw", body: []byte{0, 0, 0, 11, 0x80, 0x0f, 8, 0, 2, 1, 0x20, 0x20, 0x01, 0x0d, 0xb8}, want: false},
+		{name: "malformed attr length ipv6 withdraw", body: []byte{0, 0, 0, 10, 0x80, 0x0f, 7, 0, 2, 1, 0x20, 0x20, 0x01, 0x0d, 0xb8}, want: false},
+		{name: "6-byte non-MP_UNREACH attribute", body: []byte{0, 0, 0, 6, 0x80, 0x0e, 3, 0, 2, 1}, want: false},
+		{name: "7-byte non-MP_UNREACH attribute", body: []byte{0, 0, 0, 7, 0x90, 0x0e, 0, 3, 0, 2, 1}, want: false},
+		{name: "6-byte MP_UNREACH with extended-length flag set", body: []byte{0, 0, 0, 6, 0x90, 0x0f, 3, 0, 2, 1}, want: false},
+		{name: "7-byte MP_UNREACH without extended-length flag", body: []byte{0, 0, 0, 7, 0x80, 0x0f, 0, 3, 0, 2, 1}, want: false},
+		{name: "7-byte MP_UNREACH with wrong payload length", body: []byte{0, 0, 0, 7, 0x90, 0x0f, 0, 2, 0, 2, 1}, want: false},
+		{name: "ipv4 announce UPDATE", body: []byte{0, 0, 0, 4, 0x40, 0x01, 0x01, 0x00, 0x18, 10, 0, 0}, want: false},
+		{name: "truncated update", body: []byte{0, 0}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isEndOfRIB(tc.body))
+		})
+	}
+}
+
+func TestParseOrigin(t *testing.T) {
+	valid := []struct {
+		name  string
+		input string
+		want  uint8
+	}{
+		{name: "empty defaults to IGP (0)", input: "", want: 0},
+		{name: "igp", input: "igp", want: 0},
+		{name: "IGP uppercase", input: "IGP", want: 0},
+		{name: "egp", input: "egp", want: 1},
+		{name: "incomplete", input: "incomplete", want: 2},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseOrigin(tc.input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+	t.Run("invalid origin rejected", func(t *testing.T) {
+		_, err := parseOrigin("unknown")
+		assert.Error(t, err)
+	})
 }
 
 func TestParseCommunityAndLargeCommunity(t *testing.T) {
-	validCommunities := map[string]uint32{
-		"0:0":               0,
-		"65001:100":         65001<<16 | 100,
-		"65535:65535":       0xFFFFFFFF,
-		"no-export":         0xFFFFFF01,
-		"no-advertise":      0xFFFFFF02,
-		"blackhole":         0xFFFF029A,
-		"graceful-shutdown": 0xFFFF0000,
+	validCommunities := []struct {
+		name  string
+		input string
+		want  uint32
+	}{
+		{name: "zero", input: "0:0", want: 0},
+		{name: "asn_value", input: "65001:100", want: 65001<<16 | 100},
+		{name: "max_uint16_pair", input: "65535:65535", want: 0xFFFFFFFF},
+		{name: "no-export", input: "no-export", want: 0xFFFFFF01},
+		{name: "no-advertise", input: "no-advertise", want: 0xFFFFFF02},
+		{name: "no-export-subconfed", input: "no-export-subconfed", want: 0xFFFFFF03},
+		{name: "no-peer", input: "no-peer", want: 0xFFFFFF04},
+		{name: "blackhole", input: "blackhole", want: 0xFFFF029A},
+		{name: "graceful-shutdown", input: "graceful-shutdown", want: 0xFFFF0000},
 	}
-	for input, want := range validCommunities {
-		got, err := parseCommunity(input)
-		require.NoError(t, err, "parseCommunity(%q)", input)
-		assert.Equal(t, want, got, "parseCommunity(%q)", input)
+	for _, tc := range validCommunities {
+		t.Run("valid_community/"+tc.name, func(t *testing.T) {
+			got, err := parseCommunity(tc.input)
+			require.NoError(t, err, "parseCommunity(%q)", tc.input)
+			assert.Equal(t, tc.want, got, "parseCommunity(%q)", tc.input)
+		})
 	}
 
-	for _, bad := range []string{"", "65001", "65536:1", "1:65536", "foo:bar", "1:2:3"} {
-		_, err := parseCommunity(bad)
-		assert.Error(t, err, "parseCommunity(%q)", bad)
+	invalidCommunities := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "missing_colon", input: "65001"},
+		{name: "asn_overflow", input: "65536:1"},
+		{name: "value_overflow", input: "1:65536"},
+		{name: "non_numeric", input: "foo:bar"},
+		{name: "too_many_parts", input: "1:2:3"},
+	}
+	for _, tc := range invalidCommunities {
+		t.Run("invalid_community/"+tc.name, func(t *testing.T) {
+			_, err := parseCommunity(tc.input)
+			assert.Error(t, err, "parseCommunity(%q)", tc.input)
+		})
 	}
 
-	gotLC, err := parseLargeCommunity("4200000001:10:20")
-	require.NoError(t, err)
-	assert.Equal(t, largeCommunity{globalAdmin: 4200000001, localData1: 10, localData2: 20}, gotLC)
+	t.Run("valid_large_community", func(t *testing.T) {
+		gotLC, err := parseLargeCommunity("4200000001:10:20")
+		require.NoError(t, err)
+		assert.Equal(t, largeCommunity{globalAdmin: 4200000001, localData1: 10, localData2: 20}, gotLC)
+	})
 
-	for _, bad := range []string{"", "1:2", "1:2:3:4", "4294967296:0:0"} {
-		_, err := parseLargeCommunity(bad)
-		assert.Error(t, err, "parseLargeCommunity(%q)", bad)
+	invalidLarge := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "too_few_parts", input: "1:2"},
+		{name: "too_many_parts", input: "1:2:3:4"},
+		{name: "global_admin_overflow", input: "4294967296:0:0"},
+		{name: "local_data1_overflow", input: "1:4294967296:0"},
+		{name: "local_data2_overflow", input: "1:0:4294967296"},
 	}
+	for _, tc := range invalidLarge {
+		t.Run("invalid_large_community/"+tc.name, func(t *testing.T) {
+			_, err := parseLargeCommunity(tc.input)
+			assert.Error(t, err, "parseLargeCommunity(%q)", tc.input)
+		})
+	}
+}
+
+func TestWireEncodingEdgesBoundariesAndErrors(t *testing.T) {
+	t.Run("non-byte-aligned IPv4 and IPv6 prefixes round-trip accurately", func(t *testing.T) {
+		attrs, err := encodeRouteAttributes(routeAttributes{
+			origin:      1, // RFC 4271 EGP
+			localAS:     65001,
+			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+			ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+			communities: []uint32{65001<<16 | 1},
+		})
+		require.NoError(t, err)
+
+		v4Inputs := []string{"128.0.0.0/1", "10.128.0.0/9", "192.0.2.128/25", "198.51.100.7/32"}
+		w4 := &recordingUpdateWriter{}
+		p4 := newIPv4AnnouncePacker(w4, attrs.ipv4Attrs, make([]byte, 0, maxUpdateBodyLen))
+		for _, s := range v4Inputs {
+			p := netip.MustParsePrefix(s)
+			require.NoError(t, p4.add(ipv4Prefix{addr: p.Addr().As4(), bits: uint8(p.Bits())}))
+		}
+		require.NoError(t, p4.flush())
+		require.Len(t, w4.updates, 1)
+		u4 := &decodedUpdate{}
+		require.NoError(t, newTestUpdateDecoder().Decode(u4, w4.updates[0]))
+		assert.Equal(t, uint8(1), u4.origin, "RFC 4271 ORIGIN EGP must be 1")
+		assert.Equal(t, []uint32{65001<<16 | 1}, u4.communities)
+		var got4 []string
+		for _, p := range u4.nlri {
+			got4 = append(got4, p.String())
+		}
+		assert.Equal(t, v4Inputs, got4)
+
+		v6Inputs := []string{"2001:db8:8000::/49", "2001:db8::1/128", "8000::/1"}
+		w6 := &recordingUpdateWriter{}
+		p6 := newIPv6AnnouncePacker(w6, attrs.ipv6Attrs, attrs.ipv6NH, make([]byte, 0, maxUpdateBodyLen))
+		for _, s := range v6Inputs {
+			p := netip.MustParsePrefix(s)
+			require.NoError(t, p6.add(ipv6Prefix{addr: p.Addr().As16(), bits: uint8(p.Bits())}))
+		}
+		require.NoError(t, p6.flush())
+		require.Len(t, w6.updates, 1)
+		u6 := &decodedUpdate{}
+		require.NoError(t, newTestUpdateDecoder().Decode(u6, w6.updates[0]))
+		var got6 []string
+		for _, p := range u6.ipv6NLRI {
+			got6 = append(got6, p.String())
+		}
+		assert.Equal(t, v6Inputs, got6)
+	})
+
+	t.Run("attributes over 255 bytes use extended length flag and decode cleanly", func(t *testing.T) {
+		comms63 := make([]uint32, 63) // 252 bytes (<= 255, non-extended)
+		comms64 := make([]uint32, 64) // 256 bytes (> 255, extended)
+		for i := range comms64 {
+			comms64[i] = 65001<<16 | uint32(i+1)
+			if i < len(comms63) {
+				comms63[i] = comms64[i]
+			}
+		}
+
+		a252, err := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+			communities: comms63,
+		})
+		require.NoError(t, err)
+		a256, err := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+			communities: comms64,
+		})
+		require.NoError(t, err)
+		// 1 extra community (4 bytes) + 1 extra byte for 2-byte extended length = +5 bytes.
+		assert.Equal(t, len(a252.ipv4Attrs)+5, len(a256.ipv4Attrs))
+
+		w := &recordingUpdateWriter{}
+		p := newIPv4AnnouncePacker(w, a256.ipv4Attrs, make([]byte, 0, maxUpdateBodyLen))
+		require.NoError(t, p.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 0}, bits: 24}))
+		require.NoError(t, p.flush())
+		u := &decodedUpdate{}
+		require.NoError(t, newTestUpdateDecoder().Decode(u, w.updates[0]))
+		assert.Equal(t, comms64, u.communities)
+	})
+
+	t.Run("oversized attributes exceeding 4077-byte UPDATE body limit are rejected", func(t *testing.T) {
+		huge := make([]uint32, 1020) // 4080 bytes > 4077
+		_, err4 := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+			communities: huge,
+		})
+		require.Error(t, err4)
+		assert.Contains(t, err4.Error(), "4077")
+
+		_, err6 := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+			communities: huge,
+		})
+		require.Error(t, err6)
+		assert.Contains(t, err6.Error(), "4077")
+	})
+
+	t.Run("exact 4077-byte fit stays in one packet and 4078 splits into two", func(t *testing.T) {
+		// IPv4 withdraw overhead = 2 (withdrawn len) + 2 (path attr len) = 4 bytes.
+		// Remaining NLRI budget = 4077 - 4 = 4073 bytes.
+		// 1018 x /24 (4 bytes each = 4072 bytes) + 1 x /0 (1 byte) = 4073 bytes exact fit!
+		wExact := &recordingUpdateWriter{}
+		pw := newIPv4WithdrawPacker(wExact, make([]byte, 0, maxUpdateBodyLen))
+		require.NoError(t, pw.flush()) // empty flush is a no-op
+		assert.Empty(t, wExact.updates)
+
+		for i := 0; i < 1018; i++ {
+			require.NoError(t, pw.add(ipv4Prefix{addr: [4]byte{10, byte(i >> 8), byte(i & 0xFF), 0}, bits: 24}))
+		}
+		require.NoError(t, pw.add(ipv4Prefix{bits: 0}))
+		require.NoError(t, pw.flush())
+		require.Len(t, wExact.updates, 1)
+		assert.Equal(t, maxUpdateBodyLen, len(wExact.updates[0]))
+
+		// Adding one more /0 (total 4078 bytes) must split into 2 packets.
+		wSplit := &recordingUpdateWriter{}
+		pw2 := newIPv4WithdrawPacker(wSplit, make([]byte, 0, maxUpdateBodyLen))
+		for i := 0; i < 1018; i++ {
+			require.NoError(t, pw2.add(ipv4Prefix{addr: [4]byte{10, byte(i >> 8), byte(i & 0xFF), 0}, bits: 24}))
+		}
+		require.NoError(t, pw2.add(ipv4Prefix{bits: 0}))
+		require.NoError(t, pw2.add(ipv4Prefix{bits: 0}))
+		require.NoError(t, pw2.flush())
+		assert.Len(t, wSplit.updates, 2)
+	})
+
+	t.Run("writer errors propagate on flush and mid-stream auto-flush across all four packers", func(t *testing.T) {
+		sentinel := errors.New("write failed")
+		attrs, err := encodeRouteAttributes(routeAttributes{
+			origin:      0,
+			localAS:     65001,
+			ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+			ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+		})
+		require.NoError(t, err)
+
+		// Empty flush returns nil even when writer errors.
+		wErr := &recordingUpdateWriter{failAt: 0, err: sentinel}
+		assert.NoError(t, newIPv4AnnouncePacker(wErr, attrs.ipv4Attrs, nil).flush())
+		assert.NoError(t, newIPv4WithdrawPacker(wErr, nil).flush())
+		assert.NoError(t, newIPv6AnnouncePacker(wErr, attrs.ipv6Attrs, attrs.ipv6NH, nil).flush())
+		assert.NoError(t, newIPv6WithdrawPacker(wErr, nil).flush())
+
+		// Flush error propagation on all 4 packers.
+		p4a := newIPv4AnnouncePacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, attrs.ipv4Attrs, nil)
+		require.NoError(t, p4a.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 0}, bits: 24}))
+		assert.ErrorIs(t, p4a.flush(), sentinel)
+
+		p4w := newIPv4WithdrawPacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, nil)
+		require.NoError(t, p4w.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 0}, bits: 24}))
+		assert.ErrorIs(t, p4w.flush(), sentinel)
+
+		p6a := newIPv6AnnouncePacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, attrs.ipv6Attrs, attrs.ipv6NH, nil)
+		require.NoError(t, p6a.add(ipv6Prefix{addr: [16]byte{0x20, 0x01}, bits: 48}))
+		assert.ErrorIs(t, p6a.flush(), sentinel)
+
+		p6w := newIPv6WithdrawPacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, nil)
+		require.NoError(t, p6w.add(ipv6Prefix{addr: [16]byte{0x20, 0x01}, bits: 48}))
+		assert.ErrorIs(t, p6w.flush(), sentinel)
+
+		// Mid-stream auto-flush error on add() across all 4 packers.
+		autoErr := func(fn func() error) {
+			var gotErr error
+			for i := 0; i < 1200; i++ {
+				if gotErr = fn(); gotErr != nil {
+					break
+				}
+			}
+			assert.ErrorIs(t, gotErr, sentinel)
+		}
+		p4aAuto := newIPv4AnnouncePacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, attrs.ipv4Attrs, nil)
+		autoErr(func() error { return p4aAuto.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 1}, bits: 32}) })
+
+		p4wAuto := newIPv4WithdrawPacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, nil)
+		autoErr(func() error { return p4wAuto.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 1}, bits: 32}) })
+
+		p6aAuto := newIPv6AnnouncePacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, attrs.ipv6Attrs, attrs.ipv6NH, nil)
+		autoErr(func() error { return p6aAuto.add(ipv6Prefix{addr: [16]byte{0x20, 0x01}, bits: 128}) })
+
+		p6wAuto := newIPv6WithdrawPacker(&recordingUpdateWriter{failAt: 0, err: sentinel}, nil)
+		autoErr(func() error { return p6wAuto.add(ipv6Prefix{addr: [16]byte{0x20, 0x01}, bits: 128}) })
+	})
 }

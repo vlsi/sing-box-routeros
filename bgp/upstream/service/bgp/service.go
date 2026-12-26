@@ -921,23 +921,25 @@ func buildDialerControl(cfg resolvedPeerConfig, interfaceFinder control.Interfac
 	var fn control.Func
 	if cfg.bindInterface != "" {
 		bindIface := cfg.bindInterface
-		bindFn := control.BindToInterface(interfaceFinder, bindIface, -1)
-		fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
-			if err := bindFn(network, address, conn); err != nil {
-				return E.Cause(err, "bind_interface ", bindIface)
-			}
-			return nil
-		})
+		if bindFn := control.BindToInterface(interfaceFinder, bindIface, -1); bindFn != nil {
+			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+				if err := bindFn(network, address, conn); err != nil {
+					return E.Cause(err, "bind_interface ", bindIface)
+				}
+				return nil
+			})
+		}
 	}
 	if cfg.routingMark > 0 {
 		mark := cfg.routingMark
-		markFn := control.RoutingMark(mark)
-		fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
-			if err := markFn(network, address, conn); err != nil {
-				return E.Cause(err, "routing_mark ", mark)
-			}
-			return nil
-		})
+		if markFn := control.RoutingMark(mark); markFn != nil {
+			fn = control.Append(fn, func(network, address string, conn syscall.RawConn) error {
+				if err := markFn(network, address, conn); err != nil {
+					return E.Cause(err, "routing_mark ", mark)
+				}
+				return nil
+			})
+		}
 	}
 	if cfg.ttl > 0 {
 		isV4 := cfg.remoteAddr.Is4()

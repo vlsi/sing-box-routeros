@@ -43,14 +43,15 @@ type localBGPPeer struct {
 }
 
 type peerRouteRecord struct {
-	asPath      []uint32
-	nextHop     netip.Addr
-	origin      uint8
-	med         uint32
-	hasMED      bool
-	localPref   uint32
-	hasLP       bool
-	communities []uint32
+	asPath           []uint32
+	nextHop          netip.Addr
+	origin           uint8
+	med              uint32
+	hasMED           bool
+	localPref        uint32
+	hasLP            bool
+	communities      []uint32
+	largeCommunities corebgp.LargeCommunitiesPathAttr
 }
 
 type testPeerPlugin struct {
@@ -66,6 +67,7 @@ type testPeerPlugin struct {
 	ipv4Withdraws    map[netip.Prefix]int
 	ipv6Announces    map[netip.Prefix]int
 	ipv6Withdraws    map[netip.Prefix]int
+	events           []string
 	ipv4EoRCount     int
 	ipv6EoRCount     int
 	writer           corebgp.UpdateMessageWriter
@@ -73,20 +75,21 @@ type testPeerPlugin struct {
 }
 
 type peerDecodedUpdate struct {
-	withdrawn      []netip.Prefix
-	origin         uint8
-	asPath         []uint32
-	nextHop        netip.Addr
-	med            uint32
-	hasMED         bool
-	localPref      uint32
-	hasLP          bool
-	communities    []uint32
-	nlri           []netip.Prefix
-	ipv6NextHops   []netip.Addr
-	ipv6NLRI       []netip.Prefix
-	ipv6Withdrawn  []netip.Prefix
-	sawIPv6Unreach bool
+	withdrawn        []netip.Prefix
+	origin           uint8
+	asPath           []uint32
+	nextHop          netip.Addr
+	med              uint32
+	hasMED           bool
+	localPref        uint32
+	hasLP            bool
+	communities      []uint32
+	largeCommunities corebgp.LargeCommunitiesPathAttr
+	nlri             []netip.Prefix
+	ipv6NextHops     []netip.Addr
+	ipv6NLRI         []netip.Prefix
+	ipv6Withdrawn    []netip.Prefix
+	sawIPv6Unreach   bool
 }
 
 func newTestPeerPlugin(ipv4, ipv6 bool) *testPeerPlugin {
@@ -165,6 +168,12 @@ func newTestPeerPlugin(ipv4, ipv6 bool) *testPeerPlugin {
 					return err
 				}
 				u.communities = c
+			case corebgp.PATH_ATTR_LARGE_COMMUNITY:
+				var lc corebgp.LargeCommunitiesPathAttr
+				if err := lc.Decode(flags, b); err != nil {
+					return err
+				}
+				u.largeCommunities = lc
 			case corebgp.PATH_ATTR_MP_REACH_NLRI:
 				return reachFn(u, flags, b)
 			case corebgp.PATH_ATTR_MP_UNREACH_NLRI:
@@ -239,23 +248,27 @@ func (p *testPeerPlugin) handleUpdate(_ corebgp.PeerConfig, raw []byte) *corebgp
 	for _, w := range u.withdrawn {
 		delete(p.ipv4RIB, w)
 		p.ipv4Withdraws[w]++
+		p.events = append(p.events, "v4-withdraw:"+w.String())
 	}
 	for _, n := range u.nlri {
 		p.ipv4RIB[n] = peerRouteRecord{
-			asPath:      slices.Clone(u.asPath),
-			nextHop:     u.nextHop,
-			origin:      u.origin,
-			med:         u.med,
-			hasMED:      u.hasMED,
-			localPref:   u.localPref,
-			hasLP:       u.hasLP,
-			communities: slices.Clone(u.communities),
+			asPath:           slices.Clone(u.asPath),
+			nextHop:          u.nextHop,
+			origin:           u.origin,
+			med:              u.med,
+			hasMED:           u.hasMED,
+			localPref:        u.localPref,
+			hasLP:            u.hasLP,
+			communities:      slices.Clone(u.communities),
+			largeCommunities: slices.Clone(u.largeCommunities),
 		}
 		p.ipv4Announces[n]++
+		p.events = append(p.events, "v4-announce:"+n.String())
 	}
 	for _, w := range u.ipv6Withdrawn {
 		delete(p.ipv6RIB, w)
 		p.ipv6Withdraws[w]++
+		p.events = append(p.events, "v6-withdraw:"+w.String())
 	}
 	var nh6 netip.Addr
 	if len(u.ipv6NextHops) > 0 {
@@ -263,16 +276,18 @@ func (p *testPeerPlugin) handleUpdate(_ corebgp.PeerConfig, raw []byte) *corebgp
 	}
 	for _, n := range u.ipv6NLRI {
 		p.ipv6RIB[n] = peerRouteRecord{
-			asPath:      slices.Clone(u.asPath),
-			nextHop:     nh6,
-			origin:      u.origin,
-			med:         u.med,
-			hasMED:      u.hasMED,
-			localPref:   u.localPref,
-			hasLP:       u.hasLP,
-			communities: slices.Clone(u.communities),
+			asPath:           slices.Clone(u.asPath),
+			nextHop:          nh6,
+			origin:           u.origin,
+			med:              u.med,
+			hasMED:           u.hasMED,
+			localPref:        u.localPref,
+			hasLP:            u.hasLP,
+			communities:      slices.Clone(u.communities),
+			largeCommunities: slices.Clone(u.largeCommunities),
 		}
 		p.ipv6Announces[n]++
+		p.events = append(p.events, "v6-announce:"+n.String())
 	}
 	return nil
 }
@@ -530,6 +545,9 @@ func TestBGPService_InitialAnnounceDeltaUpdateAndWithdraw(t *testing.T) {
 
 	// Update rule-set file: merge 10.0.0.0/24 + 10.0.1.0/24 into 10.0.0.0/23
 	// while keeping 10.1.0.0/24 unchanged.
+	peer.plugin.mu.Lock()
+	eventCursor := len(peer.plugin.events)
+	peer.plugin.mu.Unlock()
 	writeSRSRuleSet(t, srsPath, "10.0.0.0/24", "10.0.1.0/24", "10.1.0.0/24")
 
 	require.Eventually(t, func() bool {
@@ -540,10 +558,12 @@ func TestBGPService_InitialAnnounceDeltaUpdateAndWithdraw(t *testing.T) {
 	unchangedAnnounces := peer.plugin.ipv4Announces[netip.MustParsePrefix("10.1.0.0/24")]
 	mergedWithdrawn := peer.plugin.ipv4Withdraws[netip.MustParsePrefix("10.0.0.0/24")]
 	mergedAnnounced := peer.plugin.ipv4Announces[netip.MustParsePrefix("10.0.0.0/23")]
+	deltaEvents := slices.Clone(peer.plugin.events[eventCursor:])
 	peer.plugin.mu.Unlock()
 	assert.Equal(t, 1, unchangedAnnounces, "unchanged prefix must not be re-announced during delta update")
 	assert.Equal(t, 1, mergedWithdrawn, "superseded /24 must be withdrawn")
 	assert.Equal(t, 1, mergedAnnounced, "aggregated /23 must be announced")
+	assert.Equal(t, []string{"v4-announce:10.0.0.0/23", "v4-withdraw:10.0.0.0/24"}, deltaEvents, "delta must announce before withdraw (make-before-break)")
 
 	// Update exclude_rule_set to exclude 10.1.0.0/24 and verify live withdrawal.
 	writeJSONRuleSet(t, excPath, "10.1.0.0/24")
@@ -827,9 +847,9 @@ func TestBGPService_RemoteZeroHoldTimeNegotiationUpdateAndShutdown(t *testing.T)
 		}
 
 		// Local hold_time was 3s (keepalive every 1s), but negotiated hold time
-		// is 0: over 1.3s of silence sing-box must send neither periodic
+		// is 0: over 3.2s of silence sing-box must send neither periodic
 		// KEEPALIVEs nor a Hold Timer Expired NOTIFICATION.
-		_, err = readRawBGPMessage(conn, 1300*time.Millisecond)
+		_, err = readRawBGPMessage(conn, 3200*time.Millisecond)
 		var netErr net.Error
 		require.ErrorAs(t, err, &netErr)
 		assert.True(t, netErr.Timeout(), "expected silence when negotiated hold time is 0, got: %v", err)
@@ -1123,7 +1143,7 @@ func TestBGPService_ProtectsAgainstUnexpectedOutboundAndInboundAnnouncements(t *
 	peer := startPassiveLocalPeer(t, "192.0.2.254", 65002, 65001, 0, true, false)
 	maxPrefixes := uint32(3)
 
-	newTestBox(t, option.Options{
+	_, logs := newTestBoxWithLogger(t, option.Options{
 		Route: &option.RouteOptions{
 			RuleSet: []option.RuleSet{
 				{
@@ -1169,12 +1189,14 @@ func TestBGPService_ProtectsAgainstUnexpectedOutboundAndInboundAnnouncements(t *
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, []string{"10.0.0.0/24", "10.1.0.0/24"}, peer.plugin.ipv4Prefixes())
 
-	// Peer injects an unexpected inbound UPDATE (198.51.100.0/24) toward sing-box.
-	// sing-box must discard it without dropping the session.
+	// Peer sends an inbound End-of-RIB first (must emit zero warnings), then
+	// two non-EoR inbound UPDATEs (must emit exactly one warning without
+	// dropping the session).
 	peer.plugin.mu.Lock()
 	writer := peer.plugin.writer
 	peer.plugin.mu.Unlock()
 	require.NotNil(t, writer)
+	require.NoError(t, writer.WriteUpdate([]byte{0, 0, 0, 0}))
 	inboundUpdate := []byte{
 		0x00, 0x00, // withdrawn len = 0
 		0x00, 0x14, // path attr len = 20
@@ -1184,13 +1206,25 @@ func TestBGPService_ProtectsAgainstUnexpectedOutboundAndInboundAnnouncements(t *
 		0x18, 198, 51, 100, // NLRI 198.51.100.0/24
 	}
 	require.NoError(t, writer.WriteUpdate(inboundUpdate))
+	require.Eventually(t, func() bool {
+		return logs.countMatching("ignoring inbound UPDATE from peer 127.0.0.1") == 1
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, writer.WriteUpdate(inboundUpdate))
 
-	// Write a rule-set containing 0.0.0.0/0 (disallowed by default).
+	// Write a rule-set containing 0.0.0.0/0 (disallowed by default) and wait
+	// deterministically for the reload rejection log.
 	writeJSONRuleSet(t, rsPath, "0.0.0.0/0")
-	// Write a rule-set exceeding max_prefixes=3.
-	time.Sleep(150 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return logs.hasWarningMatching("default route announcement is disallowed") &&
+			logs.hasWarningMatching("peer 127.0.0.1")
+	}, 5*time.Second, 20*time.Millisecond, "expected default-route reload rejection log; got %v", logs.allMessages())
+
+	// Write a rule-set exceeding max_prefixes=3 and wait deterministically for
+	// its rejection log.
 	writeJSONRuleSet(t, rsPath, "10.0.0.0/24", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24")
-	time.Sleep(150 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return logs.hasWarningMatching("prefix count exceeds max_prefixes")
+	}, 5*time.Second, 20*time.Millisecond, "expected max_prefixes reload rejection log; got %v", logs.allMessages())
 
 	// Neither disallowed update may reach the peer; previous valid routes stay intact.
 	assert.Equal(t, []string{"10.0.0.0/24", "10.1.0.0/24"}, peer.plugin.ipv4Prefixes())
@@ -1200,6 +1234,9 @@ func TestBGPService_ProtectsAgainstUnexpectedOutboundAndInboundAnnouncements(t *
 	require.Eventually(t, func() bool {
 		return slices.Equal(peer.plugin.ipv4Prefixes(), []string{"10.0.0.0/24", "10.9.0.0/24"})
 	}, 5*time.Second, 20*time.Millisecond)
+
+	assert.Equal(t, 1, logs.countMatching("ignoring inbound UPDATE from peer 127.0.0.1"),
+		"two non-EoR inbound UPDATEs must log exactly one warning per session")
 
 	peer.plugin.mu.Lock()
 	closedCount := peer.plugin.closedCount
@@ -2389,5 +2426,289 @@ func TestBGPService_DiagnosticMessagesNamePeersOptionsAndValues(t *testing.T) {
 			"expected 'entries are used' warning; got %v", logs.allMessages())
 		assert.False(t, logs.hasWarningMatching("entries are announced"),
 			"exclude_rule_set warning must not say entries are announced; got %v", logs.allMessages())
+	})
+}
+
+func TestBGPService_IPv6LiveDeltaExcludePrefixesLargeCommunitiesAndLocalAddress(t *testing.T) {
+	dir := t.TempDir()
+	rsPath := filepath.Join(dir, "v6.json")
+	writeJSONRuleSet(t, rsPath,
+		"2001:db8:0::/48",
+		"2001:db8:10::/48",
+		"2001:db8:20::/47",
+		"2001:db8:99::/48",
+	)
+
+	peer := startPassiveLocalPeer(t, "192.0.2.254", 65002, 65001, 0, false, true)
+
+	newTestBox(t, option.Options{
+		Route: &option.RouteOptions{
+			RuleSet: []option.RuleSet{
+				{
+					Type:   C.RuleSetTypeLocal,
+					Tag:    badoption.Listable[string]{"geo6"},
+					Format: C.RuleSetFormatSource,
+					LocalOptions: option.LocalRuleSet{
+						Path: rsPath,
+					},
+				},
+			},
+		},
+		Services: []option.Service{
+			{
+				Type: C.TypeBGP,
+				Tag:  "bgp-v6-delta",
+				Options: &option.BGPServiceOptions{
+					RouterID: addrPtr("192.0.2.1"),
+					LocalAS:  65001,
+					BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+						RuleSet:          badoption.Listable[string]{"geo6"},
+						ExcludePrefixes:  badoption.Listable[netip.Prefix]{netip.MustParsePrefix("2001:db8:99::/48")},
+						Families:         badoption.Listable[string]{"ipv6"},
+						NextHop:          badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1")},
+						LargeCommunities: badoption.Listable[string]{"4200000001:10:20"},
+						HoldTime:         durationPtr(30 * time.Second),
+						ConnectRetryTime: badoption.Duration(100 * time.Millisecond),
+						IdleHoldTime:     badoption.Duration(50 * time.Millisecond),
+					},
+					Peers: []option.BGPPeerOptions{
+						{
+							RemoteAddress: addrPtr("127.0.0.1"),
+							RemotePort:    peer.port,
+							RemoteAS:      65002,
+							LocalAddress:  addrPtr("127.0.0.1"),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	require.Eventually(t, func() bool {
+		peer.plugin.mu.Lock()
+		defer peer.plugin.mu.Unlock()
+		return peer.plugin.ipv6EoRCount >= 1
+	}, 5*time.Second, 20*time.Millisecond, "initial IPv6 EoR")
+
+	assert.Equal(t, []string{
+		"2001:db8:10::/48",
+		"2001:db8:20::/47",
+		"2001:db8::/48",
+	}, peer.plugin.ipv6Prefixes())
+
+	peer.plugin.mu.Lock()
+	rec := peer.plugin.ipv6RIB[netip.MustParsePrefix("2001:db8:10::/48")]
+	eventCursor := len(peer.plugin.events)
+	peer.plugin.mu.Unlock()
+	assert.Equal(t, corebgp.LargeCommunitiesPathAttr{
+		{GlobalAdmin: 4200000001, LocalData1: 10, LocalData2: 20},
+	}, rec.largeCommunities)
+
+	// Reload: merge 2001:db8:0::/48 + 2001:db8:1::/48 -> 2001:db8::/47, keep
+	// 2001:db8:10::/48 unchanged, split 2001:db8:20::/47 -> 2001:db8:20::/48.
+	writeJSONRuleSet(t, rsPath,
+		"2001:db8:0::/48",
+		"2001:db8:1::/48",
+		"2001:db8:10::/48",
+		"2001:db8:20::/48",
+	)
+	require.Eventually(t, func() bool {
+		return slices.Equal(peer.plugin.ipv6Prefixes(), []string{
+			"2001:db8:10::/48",
+			"2001:db8:20::/48",
+			"2001:db8::/47",
+		})
+	}, 5*time.Second, 20*time.Millisecond, "IPv6 live delta converged")
+
+	peer.plugin.mu.Lock()
+	unchanged6 := peer.plugin.ipv6Announces[netip.MustParsePrefix("2001:db8:10::/48")]
+	deltaEvents := slices.Clone(peer.plugin.events[eventCursor:])
+	peer.plugin.mu.Unlock()
+	assert.Equal(t, 1, unchanged6, "unchanged IPv6 prefix must not be re-announced")
+	require.Len(t, deltaEvents, 4)
+	assert.True(t, strings.HasPrefix(deltaEvents[0], "v6-announce:"), "first delta event must be announce: %v", deltaEvents)
+	assert.True(t, strings.HasPrefix(deltaEvents[1], "v6-announce:"), "second delta event must be announce: %v", deltaEvents)
+	assert.True(t, strings.HasPrefix(deltaEvents[2], "v6-withdraw:"), "third delta event must be withdraw: %v", deltaEvents)
+	assert.True(t, strings.HasPrefix(deltaEvents[3], "v6-withdraw:"), "fourth delta event must be withdraw: %v", deltaEvents)
+}
+
+func TestBGPService_ConfigValidationExtendedPartitionsAndStartErrors(t *testing.T) {
+	validPeer := option.BGPPeerOptions{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002}
+	validPfx := badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")}
+
+	invalidCases := []struct {
+		name string
+		opts option.BGPServiceOptions
+	}{
+		{
+			name: "missing peers",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001},
+		},
+		{
+			name: "unspecified router_id",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("0.0.0.0"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "multicast router_id",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("224.0.0.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "invalid listen address",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, Listen: &badoption.Addr{}, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "missing remote_address",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{{RemoteAS: 65002}}},
+		},
+		{
+			name: "unspecified remote_address",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{{RemoteAddress: addrPtr("0.0.0.0"), RemoteAS: 65002}}},
+		},
+		{
+			name: "missing local_as",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "missing remote_as",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{{RemoteAddress: addrPtr("127.0.0.1")}}},
+		},
+		{
+			name: "local_address family mismatch",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{{RemoteAddress: addrPtr("127.0.0.1"), LocalAddress: addrPtr("::1"), RemoteAS: 65002}}},
+		},
+		{
+			name: "invalid local_address multicast",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx}, Peers: []option.BGPPeerOptions{{RemoteAddress: addrPtr("127.0.0.1"), LocalAddress: addrPtr("224.0.0.1"), RemoteAS: 65002}}},
+		},
+		{
+			name: "missing rule_set and prefixes",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "unknown family",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, Families: badoption.Listable[string]{"ipv5"}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "invalid origin",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, Origin: "bogus"}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "invalid community",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, Communities: badoption.Listable[string]{"bad"}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "invalid large_community",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, LargeCommunities: badoption.Listable[string]{"1:2"}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "hold_time above 65535s",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, HoldTime: durationPtr(65536 * time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "negative connect_retry_time",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, ConnectRetryTime: badoption.Duration(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "negative idle_hold_time",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, IdleHoldTime: badoption.Duration(-time.Second)}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "ipv4 min > max prefix length",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv4PrefixLength: 25, MaxIPv4PrefixLength: 24}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "ipv4 max > 32 prefix length",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv4PrefixLength: 33}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "ipv6 min > max prefix length",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MinIPv6PrefixLength: 65, MaxIPv6PrefixLength: 64}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "ipv6 max > 128 prefix length",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, MaxIPv6PrefixLength: 129}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "duplicate ipv4 next_hop",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, NextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "duplicate ipv6 next_hop",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: validPfx, NextHop: badoption.Listable[netip.Addr]{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+		{
+			name: "invalid static prefix",
+			opts: option.BGPServiceOptions{RouterID: addrPtr("192.0.2.1"), LocalAS: 65001, BGPAnnouncementOptions: option.BGPAnnouncementOptions{Prefixes: badoption.Listable[netip.Prefix]{{}}}, Peers: []option.BGPPeerOptions{validPeer}},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			_, err := box.New(box.Options{
+				Context: include.Context(context.Background()),
+				Options: option.Options{
+					Log: &option.LogOptions{Disabled: true},
+					Services: []option.Service{
+						{Type: C.TypeBGP, Tag: "bgp-invalid-ext", Options: &tc.opts},
+					},
+				},
+			})
+			assert.Error(t, err)
+		})
+	}
+
+	t.Run("accepts hold_time boundaries 3s and 65535s", func(t *testing.T) {
+		for _, sec := range []time.Duration{3 * time.Second, 65535 * time.Second} {
+			_, err := box.New(box.Options{
+				Context: include.Context(context.Background()),
+				Options: option.Options{
+					Log: &option.LogOptions{Disabled: true},
+					Services: []option.Service{
+						{
+							Type: C.TypeBGP,
+							Tag:  "bgp-hold-ok",
+							Options: &option.BGPServiceOptions{
+								RouterID: addrPtr("192.0.2.1"),
+								LocalAS:  65001,
+								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+									Prefixes: validPfx,
+									HoldTime: durationPtr(sec),
+								},
+								Peers: []option.BGPPeerOptions{validPeer},
+							},
+						},
+					},
+				},
+			})
+			assert.NoError(t, err, "hold_time=%v", sec)
+		}
+	})
+
+	t.Run("StartStateInitialize rejects unknown rule_set tag", func(t *testing.T) {
+		instance, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-missing-rs",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.1"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								RuleSet: badoption.Listable[string]{"does-not-exist"},
+							},
+							Peers: []option.BGPPeerOptions{validPeer},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		err = instance.Start()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rule-set not found: does-not-exist")
+		_ = instance.Close()
 	})
 }

@@ -7,19 +7,23 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/json/badoption"
 
 	"github.com/jwhited/corebgp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 type scriptedAcceptListener struct {
@@ -328,5 +332,308 @@ func TestAnnouncementGroupDeduplicationAndTagCollisionSafety(t *testing.T) {
 		}
 		svc := newSvc(t, peers)
 		assert.Len(t, svc.groups, len(peers))
+	})
+}
+
+func TestPeerController_CapabilitiesAndOpenNegotiation(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	peerCfg := corebgp.PeerConfig{
+		RemoteAddress: netip.MustParseAddr("192.0.2.2"),
+		LocalAS:       65001,
+		RemoteAS:      65002,
+	}
+	rid := netip.MustParseAddr("192.0.2.2")
+	capV4 := corebgp.NewMPExtensionsCapability(corebgp.AFI_IPV4, corebgp.SAFI_UNICAST)
+	capV6 := corebgp.NewMPExtensionsCapability(corebgp.AFI_IPV6, corebgp.SAFI_UNICAST)
+	capV4Multicast := corebgp.NewMPExtensionsCapability(corebgp.AFI_IPV4, 2)
+
+	t.Run("GetCapabilities advertises configured unicast families", func(t *testing.T) {
+		c4 := newPeerController(logger, resolvedPeerConfig{ipv4: true})
+		assert.Equal(t, []corebgp.Capability{capV4}, c4.GetCapabilities(peerCfg))
+
+		c6 := newPeerController(logger, resolvedPeerConfig{ipv6: true})
+		assert.Equal(t, []corebgp.Capability{capV6}, c6.GetCapabilities(peerCfg))
+
+		cDual := newPeerController(logger, resolvedPeerConfig{ipv4: true, ipv6: true})
+		assert.Equal(t, []corebgp.Capability{capV4, capV6}, cDual.GetCapabilities(peerCfg))
+	})
+
+	t.Run("incompatible families return Unsupported Capability with requested MP capabilities", func(t *testing.T) {
+		c6 := newPeerController(logger, resolvedPeerConfig{ipv6: true})
+		notif := c6.OnOpenMessage(peerCfg, rid, []corebgp.Capability{capV4})
+		require.NotNil(t, notif)
+		assert.Equal(t, corebgp.NOTIF_CODE_OPEN_MESSAGE_ERR, notif.Code)
+		assert.Equal(t, corebgp.NOTIF_SUBCODE_UNSUPPORTED_CAPABILITY, notif.Subcode)
+		assert.Equal(t, []byte{1, 4, 0, 2, 0, 1}, notif.Data)
+	})
+
+	t.Run("non-unicast SAFI alone is ignored and rejected as Unsupported Capability", func(t *testing.T) {
+		c4 := newPeerController(logger, resolvedPeerConfig{ipv4: true})
+		notif := c4.OnOpenMessage(peerCfg, rid, []corebgp.Capability{capV4Multicast})
+		require.NotNil(t, notif)
+		assert.Equal(t, corebgp.NOTIF_CODE_OPEN_MESSAGE_ERR, notif.Code)
+		assert.Equal(t, corebgp.NOTIF_SUBCODE_UNSUPPORTED_CAPABILITY, notif.Subcode)
+		assert.Equal(t, []byte{1, 4, 0, 1, 0, 1}, notif.Data)
+	})
+
+	t.Run("partial family overlap negotiates only common family", func(t *testing.T) {
+		cDual := newPeerController(logger, resolvedPeerConfig{ipv4: true, ipv6: true})
+		notif := cDual.OnOpenMessage(peerCfg, rid, []corebgp.Capability{capV4})
+		assert.Nil(t, notif)
+		assert.True(t, cDual.negotiatedIPv4)
+		assert.False(t, cDual.negotiatedIPv6)
+	})
+
+	t.Run("no MP capability from remote implicitly negotiates IPv4 unicast", func(t *testing.T) {
+		c4 := newPeerController(logger, resolvedPeerConfig{ipv4: true})
+		notif := c4.OnOpenMessage(peerCfg, rid, nil)
+		assert.Nil(t, notif)
+		assert.True(t, c4.negotiatedIPv4)
+		assert.False(t, c4.negotiatedIPv6)
+
+		c6 := newPeerController(logger, resolvedPeerConfig{ipv6: true})
+		notif6 := c6.OnOpenMessage(peerCfg, rid, nil)
+		require.NotNil(t, notif6)
+		assert.Equal(t, corebgp.NOTIF_SUBCODE_UNSUPPORTED_CAPABILITY, notif6.Subcode)
+	})
+}
+
+func TestPeerController_SendDeltaMakeBeforeBreakOrder(t *testing.T) {
+	attrs, err := encodeRouteAttributes(routeAttributes{
+		origin:      0,
+		localAS:     65001,
+		ipv4NextHop: netip.MustParseAddr("192.0.2.1"),
+		ipv6NextHop: netip.MustParseAddr("2001:db8::1"),
+	})
+	require.NoError(t, err)
+
+	ctrl := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{
+		remoteAddr:   netip.MustParseAddr("192.0.2.2"),
+		ipv4:         true,
+		ipv6:         true,
+		encodedAttrs: attrs,
+	})
+
+	prev, err := buildPrefixSnapshot(nil, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("2001:db8:0::/48"),
+	}, nil, nil, defaultTestPolicy())
+	require.NoError(t, err)
+
+	next, err := buildPrefixSnapshot(nil, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/23"),
+		netip.MustParsePrefix("2001:db8::/47"),
+	}, nil, nil, defaultTestPolicy())
+	require.NoError(t, err)
+
+	writer := &recordingUpdateWriter{}
+	sess := &peerSession{controller: ctrl, writer: writer, ipv4: true, ipv6: true}
+	added, removed, err := ctrl.sendDelta(sess, prev, next, make([]byte, 0, maxUpdateBodyLen))
+	require.NoError(t, err)
+	assert.Equal(t, 2, added)
+	assert.Equal(t, 2, removed)
+	require.Len(t, writer.updates, 4, "expected v4 announce, v4 withdraw, v6 announce, v6 withdraw")
+
+	decoder := newTestUpdateDecoder()
+	u0, u1, u2, u3 := &decodedUpdate{}, &decodedUpdate{}, &decodedUpdate{}, &decodedUpdate{}
+	require.NoError(t, decoder.Decode(u0, writer.updates[0]))
+	require.NoError(t, decoder.Decode(u1, writer.updates[1]))
+	require.NoError(t, decoder.Decode(u2, writer.updates[2]))
+	require.NoError(t, decoder.Decode(u3, writer.updates[3]))
+
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/23")}, u0.nlri, "IPv4 announce must precede IPv4 withdraw")
+	assert.Empty(t, u0.withdrawn)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}, u1.withdrawn, "IPv4 withdraw must follow IPv4 announce")
+	assert.Empty(t, u1.nlri)
+
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("2001:db8::/47")}, u2.ipv6NLRI, "IPv6 announce must precede IPv6 withdraw")
+	assert.Empty(t, u2.ipv6Withdrawn)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("2001:db8:0::/48")}, u3.ipv6Withdrawn, "IPv6 withdraw must follow IPv6 announce")
+	assert.Empty(t, u3.ipv6NLRI)
+}
+
+func TestSocketOptionsAndControlHooks(t *testing.T) {
+	t.Run("setSocketTTL sets IP_TTL on IPv4 and IPV6_UNICAST_HOPS on IPv6", func(t *testing.T) {
+		if !platformSupportsTTL {
+			t.Skip("platform does not support TTL socket options")
+		}
+
+		// IPv4 socket check via real loopback dialer Control.
+		lis4, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer lis4.Close()
+		go func() {
+			if c, acceptErr := lis4.Accept(); acceptErr == nil {
+				_ = c.Close()
+			}
+		}()
+
+		ctrl4 := buildDialerControl(resolvedPeerConfig{
+			remoteAddr: netip.MustParseAddr("127.0.0.1"),
+			ttl:        7,
+		}, control.NewDefaultInterfaceFinder())
+		require.NotNil(t, ctrl4)
+
+		d4 := &net.Dialer{Control: ctrl4}
+		conn4, err := d4.Dial("tcp4", lis4.Addr().String())
+		require.NoError(t, err)
+		defer conn4.Close()
+
+		raw4, err := conn4.(*net.TCPConn).SyscallConn()
+		require.NoError(t, err)
+		var gotTTL4 int
+		var getErr4 error
+		require.NoError(t, raw4.Control(func(fd uintptr) {
+			gotTTL4, getErr4 = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL)
+		}))
+		require.NoError(t, getErr4)
+		assert.Equal(t, 7, gotTTL4)
+
+		// IPv6 socket check via real loopback dialer Control.
+		lis6, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		defer lis6.Close()
+		go func() {
+			if c, acceptErr := lis6.Accept(); acceptErr == nil {
+				_ = c.Close()
+			}
+		}()
+
+		ctrl6 := buildDialerControl(resolvedPeerConfig{
+			remoteAddr: netip.MustParseAddr("::1"),
+			ttl:        11,
+		}, control.NewDefaultInterfaceFinder())
+		require.NotNil(t, ctrl6)
+
+		d6 := &net.Dialer{Control: ctrl6}
+		conn6, err := d6.Dial("tcp6", lis6.Addr().String())
+		require.NoError(t, err)
+		defer conn6.Close()
+
+		raw6, err := conn6.(*net.TCPConn).SyscallConn()
+		require.NoError(t, err)
+		var gotTTL6 int
+		var getErr6 error
+		require.NoError(t, raw6.Control(func(fd uintptr) {
+			gotTTL6, getErr6 = unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS)
+		}))
+		require.NoError(t, getErr6)
+		assert.Equal(t, 11, gotTTL6)
+	})
+
+	t.Run("buildDialerControl and buildListenerControl return nil when unset and non-nil when configured", func(t *testing.T) {
+		finder := control.NewDefaultInterfaceFinder()
+		assert.Nil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")}, finder))
+		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), bindInterface: "lo0"}, finder))
+		assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"}, finder))
+
+		pNoMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")})
+		pWithMD5 := newPeerController(log.NewNOPFactory().Logger(), resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), md5Password: "secret"})
+		assert.Nil(t, buildListenerControl("", 0, []*peerController{pNoMD5}, finder))
+		assert.NotNil(t, buildListenerControl("lo0", 0, []*peerController{pNoMD5}, finder))
+		assert.NotNil(t, buildListenerControl("", 0, []*peerController{pWithMD5}, finder))
+		if runtime.GOOS == "linux" {
+			assert.NotNil(t, buildDialerControl(resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1"), routingMark: 1}, finder))
+			assert.NotNil(t, buildListenerControl("", 1, []*peerController{pNoMD5}, finder))
+		}
+	})
+
+	t.Run("non-Linux rejects md5_password and routing_mark", func(t *testing.T) {
+		if runtime.GOOS == "linux" {
+			t.Skip("platform guard test is for non-Linux hosts")
+		}
+		rid := badoption.Addr(netip.MustParseAddr("192.0.2.1"))
+		raddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+		baseOpts := option.BGPServiceOptions{
+			RouterID: &rid,
+			LocalAS:  65001,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+				Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+			},
+			Peers: []option.BGPPeerOptions{{RemoteAddress: &raddr, RemoteAS: 65002}},
+		}
+
+		md5Opts := baseOpts
+		md5Opts.Peers = []option.BGPPeerOptions{{RemoteAddress: &raddr, RemoteAS: 65002, MD5Password: "secret"}}
+		_, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-md5", md5Opts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "md5_password")
+
+		svcMarkOpts := baseOpts
+		svcMarkOpts.RoutingMark = 42
+		_, err = NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-svc-mark", svcMarkOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "routing_mark")
+
+		peerMarkOpts := baseOpts
+		peerMarkOpts.Peers = []option.BGPPeerOptions{{RemoteAddress: &raddr, RemoteAS: 65002, RoutingMark: 42}}
+		_, err = NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-peer-mark", peerMarkOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "routing_mark")
+	})
+}
+
+func TestResolvePeerOptions_DocumentedDefaultsAndStartErrors(t *testing.T) {
+	t.Run("documented defaults apply when optional fields are omitted", func(t *testing.T) {
+		rid := badoption.Addr(netip.MustParseAddr("192.0.2.1"))
+		listen := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+		raddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+		laddr := badoption.Addr(netip.MustParseAddr("192.0.2.9"))
+
+		svcIface, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-defaults", option.BGPServiceOptions{
+			RouterID: &rid,
+			LocalAS:  65001,
+			Listen:   &listen,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+				Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+			},
+			Peers: []option.BGPPeerOptions{
+				{
+					RemoteAddress: &raddr,
+					LocalAddress:  &laddr,
+					RemoteAS:      65001, // iBGP -> default local_pref 100
+				},
+			},
+		})
+		require.NoError(t, err)
+		svc := svcIface.(*Service)
+		assert.Equal(t, "127.0.0.1:179", svc.listenAddr)
+		require.Len(t, svc.peers, 1)
+		cfg := svc.peers[0].cfg
+		assert.Equal(t, uint16(179), cfg.remotePort)
+		assert.Equal(t, uint16(90), cfg.holdTimeSeconds)
+		assert.Equal(t, int64(5*time.Second), cfg.connectRetryTime)
+		assert.Equal(t, int64(5*time.Second), cfg.idleHoldTime)
+		assert.Equal(t, DefaultMaxPrefixes, svc.groups[0].policy.maxPrefixes)
+
+		// Verify wire attributes encode default iBGP local_pref=100 and local_address IPv4 next_hop fallback.
+		w := &recordingUpdateWriter{}
+		p := newIPv4AnnouncePacker(w, cfg.encodedAttrs.ipv4Attrs, make([]byte, 0, maxUpdateBodyLen))
+		require.NoError(t, p.add(ipv4Prefix{addr: [4]byte{10, 0, 0, 0}, bits: 24}))
+		require.NoError(t, p.flush())
+		u := &decodedUpdate{}
+		require.NoError(t, newTestUpdateDecoder().Decode(u, w.updates[0]))
+		assert.True(t, u.hasLocalPref)
+		assert.Equal(t, uint32(100), u.localPref)
+		assert.Equal(t, netip.MustParseAddr("192.0.2.9"), u.nextHop)
+	})
+
+	t.Run("StartStateInitialize rejects missing router in context when rule_set is configured", func(t *testing.T) {
+		rid := badoption.Addr(netip.MustParseAddr("192.0.2.1"))
+		raddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+		svc, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "bgp-no-router", option.BGPServiceOptions{
+			RouterID: &rid,
+			LocalAS:  65001,
+			BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+				RuleSet: badoption.Listable[string]{"geo"},
+			},
+			Peers: []option.BGPPeerOptions{{RemoteAddress: &raddr, RemoteAS: 65002}},
+		})
+		require.NoError(t, err)
+		err = svc.Start(adapter.StartStateInitialize, &adapter.Scope{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing router")
 	})
 }

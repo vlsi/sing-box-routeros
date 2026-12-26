@@ -40,5 +40,6 @@ patch -d "$out_dir" -p1 -s < "$script_dir/upstream/patch/sing-box-v${SING_BOX_VE
 cp "$script_dir/upstream/option/bgp.go" "$out_dir/option/bgp.go"
 cp "$script_dir/upstream/include/bgp.go" "$out_dir/include/bgp.go"
 cp "$script_dir/upstream/include/bgp_stub.go" "$out_dir/include/bgp_stub.go"
+cp "$script_dir/upstream/include/bgp_stub_test.go" "$out_dir/include/bgp_stub_test.go"
 mkdir -p "$out_dir/service/bgp"
 cp "$script_dir/upstream/service/bgp/"*.go "$out_dir/service/bgp/"
