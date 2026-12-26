@@ -1468,22 +1468,26 @@ func TestBGPService_ConfigValidationRejectsInvalidOptions(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := box.New(box.Options{
-				Context: include.Context(context.Background()),
-				Options: option.Options{
-					Log: &option.LogOptions{Disabled: true},
-					Services: []option.Service{
-						{
-							Type:    C.TypeBGP,
-							Tag:     "bgp-invalid",
-							Options: &tc.opts,
-						},
-					},
-				},
-			})
+			_, err := newConfigOnlyBox("bgp-invalid", &tc.opts)
 			assert.Error(t, err)
 		})
 	}
+}
+
+func newConfigOnlyBox(tag string, opts *option.BGPServiceOptions) (*box.Box, error) {
+	return box.New(box.Options{
+		Context: include.Context(context.Background()),
+		Options: option.Options{
+			Log: &option.LogOptions{Disabled: true},
+			Services: []option.Service{
+				{
+					Type:    C.TypeBGP,
+					Tag:     tag,
+					Options: opts,
+				},
+			},
+		},
+	})
 }
 
 func makeBulkTestPrefixes(count int) badoption.Listable[netip.Prefix] {
@@ -2647,41 +2651,21 @@ func TestBGPService_ConfigValidationExtendedPartitionsAndStartErrors(t *testing.
 
 	for _, tc := range invalidCases {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
-			_, err := box.New(box.Options{
-				Context: include.Context(context.Background()),
-				Options: option.Options{
-					Log: &option.LogOptions{Disabled: true},
-					Services: []option.Service{
-						{Type: C.TypeBGP, Tag: "bgp-invalid-ext", Options: &tc.opts},
-					},
-				},
-			})
+			_, err := newConfigOnlyBox("bgp-invalid-ext", &tc.opts)
 			assert.Error(t, err)
 		})
 	}
 
 	t.Run("accepts hold_time boundaries 3s and 65535s", func(t *testing.T) {
 		for _, sec := range []time.Duration{3 * time.Second, 65535 * time.Second} {
-			_, err := box.New(box.Options{
-				Context: include.Context(context.Background()),
-				Options: option.Options{
-					Log: &option.LogOptions{Disabled: true},
-					Services: []option.Service{
-						{
-							Type: C.TypeBGP,
-							Tag:  "bgp-hold-ok",
-							Options: &option.BGPServiceOptions{
-								RouterID: addrPtr("192.0.2.1"),
-								LocalAS:  65001,
-								BGPAnnouncementOptions: option.BGPAnnouncementOptions{
-									Prefixes: validPfx,
-									HoldTime: durationPtr(sec),
-								},
-								Peers: []option.BGPPeerOptions{validPeer},
-							},
-						},
-					},
+			_, err := newConfigOnlyBox("bgp-hold-ok", &option.BGPServiceOptions{
+				RouterID: addrPtr("192.0.2.1"),
+				LocalAS:  65001,
+				BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+					Prefixes: validPfx,
+					HoldTime: durationPtr(sec),
 				},
+				Peers: []option.BGPPeerOptions{validPeer},
 			})
 			assert.NoError(t, err, "hold_time=%v", sec)
 		}

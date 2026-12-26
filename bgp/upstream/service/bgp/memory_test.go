@@ -267,7 +267,7 @@ func TestBGPMemoryChild(t *testing.T) {
 	if waitReload {
 		reloadedCh = make(chan struct{})
 		rs, ok := instance.Router().RuleSet("geoip")
-		require.True(t, ok)
+		require.True(t, ok, "rule-set %q not found", "geoip")
 		var once sync.Once
 		elem := rs.RegisterCallback(func(_ adapter.RuleSet) {
 			once.Do(func() { close(reloadedCh) })
@@ -601,7 +601,7 @@ func TestBGPMemoryMeasurement(t *testing.T) {
 		}))
 		peer.close()
 	}
-	// 3b. Documented example.json path (rule_set + prefixes 198.18.0.0/15 +
+	// Documented example.json policy (rule_set + prefixes 198.18.0.0/15 +
 	// exclude_prefixes 192.0.2.0/24 via netipx.IPSetBuilder), steady-state and
 	// after live reload, alongside matched no-BGP reload baseline.
 	{

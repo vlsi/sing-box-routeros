@@ -458,6 +458,7 @@ func TestPeerController_SendDeltaMakeBeforeBreakOrder(t *testing.T) {
 type recordingWarnLogger struct {
 	log.ContextLogger
 	warnings []string
+	debugs   []string
 }
 
 func (l *recordingWarnLogger) Warn(args ...any) {
@@ -468,6 +469,44 @@ func (l *recordingWarnLogger) Warn(args ...any) {
 		}
 	}
 	l.warnings = append(l.warnings, b.String())
+}
+
+func (l *recordingWarnLogger) Debug(args ...any) {
+	var b strings.Builder
+	for _, arg := range args {
+		if s, ok := arg.(string); ok {
+			b.WriteString(s)
+		}
+	}
+	l.debugs = append(l.debugs, b.String())
+}
+
+func TestNewCoreBGPLoggerRoutingAndFormatGroupPeers(t *testing.T) {
+	t.Run("routes errors damping and inbound rejections to Warn and routine transitions to Debug", func(t *testing.T) {
+		logger := &recordingWarnLogger{ContextLogger: log.NewNOPFactory().Logger()}
+		cbLogger := (&Service{logger: logger}).newCoreBGPLogger()
+
+		cbLogger("[127.0.0.1] FSM-out dial error: connection refused")
+		cbLogger("[127.0.0.1] damping peer for 1m0s")
+		cbLogger("[127.0.0.1] rejecting inbound connection from unknown peer")
+		cbLogger("[127.0.0.1] FSM-out transition openConfirm => established")
+
+		assert.Len(t, logger.warnings, 3, "error, damping, and inbound rejection messages must route to Warn")
+		assert.Len(t, logger.debugs, 1, "routine FSM transition must route to Debug with zero Warn logs")
+	})
+
+	t.Run("formatGroupPeers formats single and multiple peer addresses", func(t *testing.T) {
+		single := formatGroupPeers([]*peerController{
+			{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")}},
+		})
+		assert.Equal(t, "peer 127.0.0.1", single)
+
+		multi := formatGroupPeers([]*peerController{
+			{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("127.0.0.1")}},
+			{cfg: resolvedPeerConfig{remoteAddr: netip.MustParseAddr("2001:db8::2")}},
+		})
+		assert.Equal(t, "peers 127.0.0.1, 2001:db8::2", multi)
+	})
 }
 
 func TestPeerController_HandleInboundUpdateIgnoresEoRAndWarnsOnceOnNonEoR(t *testing.T) {

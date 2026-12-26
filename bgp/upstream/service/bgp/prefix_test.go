@@ -237,7 +237,7 @@ func TestBuildPrefixSnapshot_RejectsDisallowedPrefixes(t *testing.T) {
 
 	t.Run("invalid prefix rejected by validatePrefix", func(t *testing.T) {
 		assert.ErrorIs(t, defaultTestPolicy().validatePrefix(netip.Prefix{}), ErrUnexpectedPrefix)
-		assert.False(t, normalizePrefix(netip.Prefix{}).IsValid())
+		assert.Equal(t, netip.Prefix{}, normalizePrefix(netip.Prefix{}))
 	})
 }
 
