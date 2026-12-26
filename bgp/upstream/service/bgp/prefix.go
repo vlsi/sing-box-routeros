@@ -117,16 +117,16 @@ func (p prefixPolicy) validatePrefix(prefix netip.Prefix) error {
 	}
 	bits := uint8(prefix.Bits())
 	if bits == 0 && !p.allowDefaultRoute {
-		return fmt.Errorf("%w: %s", ErrDefaultRouteDisallowed, prefix)
+		return fmt.Errorf("%w: %s (set allow_default_route to true to allow)", ErrDefaultRouteDisallowed, prefix)
 	}
 	if addr.Is4() {
 		if bits < p.minIPv4Bits || bits > p.maxIPv4Bits {
-			return fmt.Errorf("%w: %s (allowed /%d..%d)", ErrPrefixLengthOutOfRange, prefix, p.minIPv4Bits, p.maxIPv4Bits)
+			return fmt.Errorf("%w: %s (allowed /%d../%d by min_ipv4_prefix_length and max_ipv4_prefix_length)", ErrPrefixLengthOutOfRange, prefix, p.minIPv4Bits, p.maxIPv4Bits)
 		}
 		return nil
 	}
 	if bits < p.minIPv6Bits || bits > p.maxIPv6Bits {
-		return fmt.Errorf("%w: %s (allowed /%d..%d)", ErrPrefixLengthOutOfRange, prefix, p.minIPv6Bits, p.maxIPv6Bits)
+		return fmt.Errorf("%w: %s (allowed /%d../%d by min_ipv6_prefix_length and max_ipv6_prefix_length)", ErrPrefixLengthOutOfRange, prefix, p.minIPv6Bits, p.maxIPv6Bits)
 	}
 	return nil
 }

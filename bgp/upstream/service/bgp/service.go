@@ -85,7 +85,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 	}
 	routerID := netip.Addr(*options.RouterID).Unmap()
 	if !routerID.Is4() || routerID.IsUnspecified() || routerID.IsMulticast() {
-		return nil, E.New("router_id must be a valid non-zero unicast IPv4 address")
+		return nil, E.New("router_id must be a valid non-zero unicast IPv4 address: ", routerID)
 	}
 	if len(options.Peers) == 0 {
 		return nil, E.New("missing peers")
@@ -103,7 +103,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
 		if options.Listen != nil {
 			addr = netip.Addr(*options.Listen).Unmap()
 			if !addr.IsValid() {
-				return nil, E.New("invalid listen address")
+				return nil, E.New("invalid listen address: ", netip.Addr(*options.Listen))
 			}
 		}
 		port := options.ListenPort
@@ -219,14 +219,14 @@ func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if !meta.ContainsIPCIDRRule {
 				s.logger.Warn("rule-set ", rsTag, " contains no destination ip_cidr rules")
 			} else if meta.ContainsNonIPCIDRRule {
-				s.logger.Warn("rule-set ", rsTag, " contains non-IP rules; only destination ip_cidr entries are announced")
+				s.logger.Warn("rule-set ", rsTag, " contains non-IP rules; only destination ip_cidr entries are used")
 			}
 		}
 
-		for i, group := range s.groups {
+		for _, group := range s.groups {
 			snapshot, err := group.rebuild()
 			if err != nil {
-				return E.Cause(err, "build initial prefixes for announcement group[", i, "]")
+				return E.Cause(err, "build initial prefixes for ", formatGroupPeers(group.peers))
 			}
 			group.mu.Lock()
 			group.current = snapshot
@@ -416,7 +416,7 @@ func (s *Service) onRuleSetUpdated(tag string) {
 		snapshot, err := group.rebuild()
 		if err != nil {
 			group.mu.Unlock()
-			s.logger.Error("rejecting BGP update after rule-set ", tag, " reload (keeping previous routes): ", err)
+			s.logger.Error("rejecting BGP update for ", formatGroupPeers(group.peers), " after rule-set ", tag, " reload (keeping previous routes): ", err)
 			continue
 		}
 		group.current = snapshot
@@ -425,6 +425,17 @@ func (s *Service) onRuleSetUpdated(tag string) {
 		}
 		group.mu.Unlock()
 	}
+}
+
+func formatGroupPeers(peers []*peerController) string {
+	if len(peers) == 1 {
+		return "peer " + peers[0].cfg.remoteAddr.String()
+	}
+	addrs := make([]string, len(peers))
+	for i, p := range peers {
+		addrs[i] = p.cfg.remoteAddr.String()
+	}
+	return "peers " + strings.Join(addrs, ", ")
 }
 
 func (g *announcementGroup) rebuild() (*prefixSnapshot, error) {
@@ -640,13 +651,13 @@ func resolvePeerOptions(routerID netip.Addr, svc option.BGPServiceOptions, peer 
 	if connectRetry == 0 {
 		connectRetry = defaultConnectRetry
 	} else if connectRetry < 0 {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("connect_retry_time must be positive")
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("connect_retry_time must be positive: ", connectRetry)
 	}
 	idleHold := time.Duration(ann.IdleHoldTime)
 	if idleHold == 0 {
 		idleHold = defaultIdleHoldTime
 	} else if idleHold < 0 {
-		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("idle_hold_time must be positive")
+		return resolvedPeerConfig{}, announcementGroupSpec{}, E.New("idle_hold_time must be positive: ", idleHold)
 	}
 
 	policy, err := buildPrefixPolicy(ann, ipv4Enabled, ipv6Enabled)
@@ -812,7 +823,10 @@ func parseHoldTimeSeconds(raw *badoption.Duration) (uint16, error) {
 	if d == 0 {
 		return 0, nil
 	}
-	if d < 0 || d%time.Second != 0 {
+	if d < 0 {
+		return 0, E.New("hold_time must be 0s or between 3s and 65535s")
+	}
+	if d%time.Second != 0 {
 		return 0, E.New("hold_time must be a whole number of seconds")
 	}
 	sec := d / time.Second
@@ -837,7 +851,7 @@ func buildPrefixPolicy(ann option.BGPAnnouncementOptions, ipv4Enabled, ipv6Enabl
 		max4 = 32
 	}
 	if min4 > 32 || max4 > 32 || min4 > max4 {
-		return prefixPolicy{}, E.New("invalid IPv4 prefix length range: ", min4, "..", max4)
+		return prefixPolicy{}, E.New("invalid IPv4 prefix length range (min_ipv4_prefix_length=", min4, ", max_ipv4_prefix_length=", max4, ")")
 	}
 
 	min6 := ann.MinIPv6PrefixLength
@@ -846,7 +860,7 @@ func buildPrefixPolicy(ann option.BGPAnnouncementOptions, ipv4Enabled, ipv6Enabl
 		max6 = 128
 	}
 	if min6 > 128 || max6 > 128 || min6 > max6 {
-		return prefixPolicy{}, E.New("invalid IPv6 prefix length range: ", min6, "..", max6)
+		return prefixPolicy{}, E.New("invalid IPv6 prefix length range (min_ipv6_prefix_length=", min6, ", max_ipv6_prefix_length=", max6, ")")
 	}
 
 	return prefixPolicy{

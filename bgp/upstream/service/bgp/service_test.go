@@ -2285,3 +2285,109 @@ func TestBGPService_PassivePeerRejectsOutboundOnlyOptions(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func TestBGPService_DiagnosticMessagesNamePeersOptionsAndValues(t *testing.T) {
+	t.Run("startup prefix error names peer address and allow_default_route instead of announcement group", func(t *testing.T) {
+		instance, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-diag-default",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.1"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0")},
+							},
+							Peers: []option.BGPPeerOptions{
+								{RemoteAddress: addrPtr("192.0.2.9"), RemoteAS: 65002},
+							},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		err = instance.Start()
+		require.ErrorIs(t, err, bgp.ErrDefaultRouteDisallowed)
+		assert.Contains(t, err.Error(), "peer 192.0.2.9")
+		assert.Contains(t, err.Error(), "allow_default_route")
+		assert.NotContains(t, err.Error(), "announcement group")
+		_ = instance.Close()
+	})
+
+	t.Run("negative whole-second hold_time reports range error", func(t *testing.T) {
+		_, err := box.New(box.Options{
+			Context: include.Context(context.Background()),
+			Options: option.Options{
+				Log: &option.LogOptions{Disabled: true},
+				Services: []option.Service{
+					{
+						Type: C.TypeBGP,
+						Tag:  "bgp-neg-hold",
+						Options: &option.BGPServiceOptions{
+							RouterID: addrPtr("192.0.2.1"),
+							LocalAS:  65001,
+							BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+								Prefixes: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/24")},
+								HoldTime: durationPtr(-10 * time.Second),
+							},
+							Peers: []option.BGPPeerOptions{
+								{RemoteAddress: addrPtr("127.0.0.1"), RemoteAS: 65002},
+							},
+						},
+					},
+				},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hold_time must be 0s or between 3s and 65535s")
+	})
+
+	t.Run("mixed exclude_rule_set warning says entries are used rather than announced", func(t *testing.T) {
+		dir := t.TempDir()
+		excPath := filepath.Join(dir, "mixed-exc.json")
+		payload := []byte(`{"version":3,"rules":[{"domain":["example.com"],"ip_cidr":["10.0.0.0/24"]}]}`)
+		require.NoError(t, os.WriteFile(excPath, payload, 0o600))
+
+		_, logs := newTestBoxWithLogger(t, option.Options{
+			Route: &option.RouteOptions{
+				RuleSet: []option.RuleSet{
+					{
+						Type:   C.RuleSetTypeLocal,
+						Tag:    badoption.Listable[string]{"bypass"},
+						Format: C.RuleSetFormatSource,
+						LocalOptions: option.LocalRuleSet{
+							Path: excPath,
+						},
+					},
+				},
+			},
+			Services: []option.Service{
+				{
+					Type: C.TypeBGP,
+					Tag:  "bgp-mixed-exc",
+					Options: &option.BGPServiceOptions{
+						RouterID: addrPtr("192.0.2.1"),
+						LocalAS:  65001,
+						BGPAnnouncementOptions: option.BGPAnnouncementOptions{
+							Prefixes:       badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.0.0.0/16")},
+							ExcludeRuleSet: badoption.Listable[string]{"bypass"},
+						},
+						Peers: []option.BGPPeerOptions{
+							{RemoteAddress: addrPtr("192.0.2.9"), RemoteAS: 65002},
+						},
+					},
+				},
+			},
+		})
+
+		assert.True(t, logs.hasWarningMatching("rule-set bypass contains non-IP rules; only destination ip_cidr entries are used"),
+			"expected 'entries are used' warning; got %v", logs.allMessages())
+		assert.False(t, logs.hasWarningMatching("entries are announced"),
+			"exclude_rule_set warning must not say entries are announced; got %v", logs.allMessages())
+	})
+}
